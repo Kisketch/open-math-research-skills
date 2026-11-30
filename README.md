@@ -16,7 +16,7 @@ frontier-math-suite/
 ├── README.md / CHANGELOG.md
 ├── notes/      shared-discipline.md · independent-thinking.md · auto-research.md · full-auto-spec.md · breakthrough-patterns.md
 ├── skills/     9 × math-*/  (SKILL.md + references/)
-├── scripts/    11 guard & autonomy scripts (stdlib-only, python -I safe)
+├── scripts/    11 guard & autonomy scripts + 2 shared modules (stdlib-only, python -I safe)
 └── tests/      unit & end-to-end verification suite
 ```
 
@@ -87,17 +87,24 @@ state only, never the conclusion tier. Minimum citable standard: L2.
 
 | Script | Enforces |
 |---|---|
-| `claim_gate.py` | Atomic claim/release on the task board (mutual exclusion, no race window) |
+| `claim_gate.py` | Claim/release on the task board under a cross-process file lock (writers that bypass the script are not covered) |
 | `event_append.py` | Sole legal `events.jsonl` writer: nine-enum validation, synonym rejection, D9 lesson on abandon |
 | `budget_enforcer.py` | Four-cap ledger (rounds/tokens/seconds/cost): exit 3 = 90% switch, exit 4 = hard stop |
-| `label_gate.py` | Tier-A label interception: strict L1–L4 & axiom whitelist verification, rejects custom axioms & build errors |
+| `label_gate.py` | Tier-A label interception: checks the L1–L4 logs (each must end with `exit code: 0`) and the axiom whitelist |
 | `frontier.py` | Numeric frontier from the board; duplicate-id contradiction check; `--out` writes atomically |
 | `prefix_freeze.py` | Byte-exact SHA256 prefix-freeze sentinel (`read_bytes`); detects CRLF/LF drift |
 | `proof_trace.py` | Chronological proof-reasoning archive (`start/step/done/skip/invalidate/report/gaps`) with assumption cascade reopen |
 | `pattern_triage.py` | Mechanical Breakthrough-Pattern 1–12 matching & Explore/Audit scaffold orthogonality check |
 | `adjudicate_gate.py` | Isolated AD-1/AD-2 fail-closed dual-verdict gate, append-only `escalation-queue.jsonl`, deadend novelty gate |
-| `subagent_dispatch.py` | Conflict-free parallel DAG wave selection, stripped worker packets, scope/label-safe `merge-check` |
+| `subagent_dispatch.py` | Conflict-free waves that also respect active claims; proofs need an independent audit of those exact files, for that exact version of the node, before dependents start; `merge-check` compares the worktree's files with the starting commit |
+| `guard_lib.py`, `worktree_state.py` | Shared code (not commands): strict input, locks, trace state, budget ledgers, and the worktree check |
 | `auto_research.py` | Autonomous loop (`learn → candidates → decide → fanout → run`) with `--budget` 90% switch, no-progress breaker, parallel lanes & handoff |
+
+**Not included:** the external components named in `notes/full-auto-spec.md`, such as
+`net-policy-enforcer`, `fs-guard`, `invariant-hooks`, `verdict-recorder` and `log-writer`, and
+`notes/design-blueprint.md`. Without the external guards, INV-2, 3, 5, 6, 7 and 8 are **not fully
+enforced**, so math-autopilot must refuse duty. A project's own rules on human checkpoints and
+independent review also take precedence over this suite.
 
 Guard readiness is a hard prerequisite for math-autopilot: missing/unverified guards →
 refuse duty, never self-build guards. Run everything with `python -I` (isolated, no

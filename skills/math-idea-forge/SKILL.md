@@ -4,7 +4,7 @@ description: >-
   Idea forge generating conjectures and proof/search strategies via Lakatos loop plus ToT/GoT.
   Use when triaging stuck proofs, routing prove/search lanes, or running counterexample searches.
   Do NOT use for acceptance grading, paper writing, or final adjudication of truth.
-version: "3.3.0"
+version: "3.3.1"
 ---
 
 # math-idea-forge — Idea Forge

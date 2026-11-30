@@ -45,17 +45,22 @@ the loop driver (`run`) repeats the cycle until converge/park/budget/breaker fir
    stop-loss deprioritization; 1–2 failures retry lower with the lesson applied). Also
    sets `plateau_detected` when stagnation is seen so `bold-probe` directions can surface.
 1. **GAPS.** Read open items from the trace archive (`proof_trace.py gaps --task T --acceptance A.json`):
-   failed scopes, partial scopes, unfinished/reopened scopes, skipped scopes, and acceptance
+   failed, partial, stale, unfinished/reopened and skipped scopes, and acceptance
    items never started. Gaps are data, not verdicts — each carries its lesson/reason.
 2. **CANDIDATES.** Build the direction list (`auto_research.py candidates --learned L.json [--deadends D.md] [--quarantine DIR]`):
    retries of failed scopes (learned-adjusted), attempts of skipped scopes, next
    acceptance items, plus agent-proposed probes (`bold-probe` gets boosted during plateaus).
    Run `adjudicate_gate.py novelty-check` (or pass `--deadends`/`--quarantine`) to filter
-   near-duplicate probes before spending attempt budget.
+   near-duplicate probes before spending attempt budget. This only compares text, so also
+   review dead ends by hand. Filtered probes are listed under `filtered`.
 3. **DECIDE.** The script disposes (`auto_research.py decide --fanout K`): it drops unmet
-   dependencies and over-budget items, ranks by learned-value-then-cost, breaks ties by
+   dependencies, over-budget items and stop-loss candidates, ranks by learned-value-then-cost, breaks ties by
    id, and writes the decision record with every elimination reason. The ranking is
    binding unless a dual-verdict adjudication overrides it (`adjudicate_gate.py dual-verdict`).
+   Stop-loss is always checked against the trace, even without `--learned`. It also covers probes
+   whose id or target is the stopped scope. To allow one, set `stop_loss_override` in that scope's
+   acceptance item to a reason of at least 10 characters. A target reworded as new text counts as a
+   new route, so also use `--deadends`.
    No viable candidate is a park-with-event signal (exit 3), never a question.
 4. **FANOUT.** Expand the top-K decision lanes (`auto_research.py fanout`): each lane
    gets its own budget slice and mutable scope; lanes share the frozen prefix (`prefix_freeze.py`)
@@ -74,14 +79,16 @@ the loop driver (`run`) repeats the cycle until converge/park/budget/breaker fir
    to `--round-log`.
 8. **CONVERGE.** Ask the referee (`auto_research.py converge --task T --acceptance A.json --window K`):
    requires all acceptance items `DONE-SUCCESS` (zero `never_started`, zero `open_gaps`,
-   positive `successes`); empty traces never falsely converge. Also tracks `progress_hash`
-   across executed rounds (`--no-progress-limit N`, `--budget LEDGER.json` 90% switch / cap breach -> exit 4 + handoff).
+   positive `successes`); empty traces never falsely converge. This is based on self-reported
+   results, so it is **not an audit**. A round counts as progress only if a scope reaches
+   DONE-SUCCESS for the first time in the run; failures, partial results and retries do not
+   reset the breaker. A nonzero hook exit code is always a failure (`--no-progress-limit N`, `--budget LEDGER.json` 90% switch / cap breach / invalid usage or ledger -> exit 4 + handoff).
 
 Deterministic tiebreak order (no stalls, ever): higher learned value → lower cost →
 lexicographically smaller id. A tie is not a reason to ask; it is a reason to take
 the cheaper one and record why.
 
-**One-command driver.** `auto_research.py run --task T --acceptance A.json [--rounds N] [--lanes K] [--window K] [--budget L.json] [--no-progress-limit 3] [--handoff HANDOFF.md] [--escalate Q.jsonl] [--deadends deadends.md] [--quarantine conjectures/bold] [--parallel] [--execute CMD]` runs the whole cycle: learn → gaps → candidates → decide → fanout → (parallel) execute-hook per lane → adjudicate → log → budget/breaker check → converge, repeating until converge (0), park (3), or budget/no-progress stop (4) with automatic handoff generation. The `--execute` hook receives a JSON plan file (`{task, round, lane, candidate, trace, round_log, result_file}`) and may return structured JSON (`{status, evidence, lesson, tokens, cost}`) via `result_file` or stdout last line; without `--execute`, `run` does a decide-only dry round. Every round is replayable from traces + `rounds.jsonl`.
+**One-command driver.** `auto_research.py run --task T --acceptance A.json [--rounds N] [--lanes K] [--window K] [--budget L.json] [--no-progress-limit 3] [--handoff HANDOFF.md] [--escalate Q.jsonl] [--deadends deadends.md] [--quarantine conjectures/bold] [--parallel] [--execute CMD]` runs the whole cycle: learn → gaps → candidates → decide → fanout → (parallel) execute-hook per lane → adjudicate → log → budget/breaker check → converge, repeating until converge (0), park (3), or budget/no-progress stop (4) with automatic handoff generation. The `--execute` hook receives a JSON plan file (`{task, round, lane, candidate, trace, round_log, result_file}`) and must return structured JSON (`{status, evidence, lesson, tokens, cost}`) in `result_file` or, if that file does not exist, as its whole stdout or the last line of it. `status` is `success`, `partial` or `failure`; `success` and `partial` need `evidence`; anything else counts as a failure, but any usage it reports is still charged. If `run` stops on an error, it tries both to record a `run_error` and to write the handoff file; without `--execute`, `run` does a decide-only dry round. Every round is replayable from traces + `rounds.jsonl`.
 
 ## 3. Auto-reasoning discipline (per direction, automatic)
 

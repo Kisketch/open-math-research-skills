@@ -36,27 +36,27 @@ class TestGuardAndAutonomyScripts(unittest.TestCase):
     def test_label_gate_blocks_custom_axioms_errors_and_fake_fresh(self):
         ev = self.tmp / "ev"
         ev.mkdir()
-        (ev / "L1.log").write_text("Build completed successfully (0 errors)\n", encoding="utf-8")
-        (ev / "L2_axioms.log").write_text("'Main.thm' depends on axioms: [propext, Classical.choice]\n", encoding="utf-8")
-        (ev / "L3_fresh.log").write_text("lake env leanchecker --fresh Main: OK\n", encoding="utf-8")
+        (ev / "L1.log").write_text("Build completed successfully (0 errors)\nexit code: 0\n", encoding="utf-8")
+        (ev / "L2_axioms.log").write_text("'Main.thm' depends on axioms: [propext, Classical.choice]\nexit code: 0\n", encoding="utf-8")
+        (ev / "L3_fresh.log").write_text("lake env leanchecker --fresh Main: OK\nexit code: 0\n", encoding="utf-8")
         (ev / "rg_scan.log").write_text("0 matches\n", encoding="utf-8")
         ok = run_script("label_gate.py", ["machine_checked", "--evidence", str(ev)])
         self.assertEqual(ok.returncode, 0, ok.stdout)
 
         # Custom axiom without sorryAx must be downgraded.
-        (ev / "L2_axioms.log").write_text("'Main.thm' depends on axioms: [propext, my_custom_rh]\n", encoding="utf-8")
+        (ev / "L2_axioms.log").write_text("'Main.thm' depends on axioms: [propext, my_custom_rh]\nexit code: 0\n", encoding="utf-8")
         bad_ax = run_script("label_gate.py", ["machine_checked", "--evidence", str(ev)])
         self.assertEqual(bad_ax.returncode, 1, bad_ax.stdout)
 
         # Restore L2, break L1 with build error -> must downgrade.
-        (ev / "L2_axioms.log").write_text("'Main.thm' depends on axioms: [propext]\n", encoding="utf-8")
-        (ev / "L1.log").write_text("Main.lean:12:4: error: unknown identifier\n", encoding="utf-8")
+        (ev / "L2_axioms.log").write_text("'Main.thm' depends on axioms: [propext]\nexit code: 0\n", encoding="utf-8")
+        (ev / "L1.log").write_text("Main.lean:12:4: error: unknown identifier\nexit code: 0\n", encoding="utf-8")
         bad_l1 = run_script("label_gate.py", ["machine_checked", "--evidence", str(ev)])
         self.assertEqual(bad_l1.returncode, 1, bad_l1.stdout)
 
         # Restore L1, put negation trick in L3 -> must downgrade.
-        (ev / "L1.log").write_text("Build completed\n", encoding="utf-8")
-        (ev / "L3_fresh.log").write_text("WARNING: --fresh skipped in fast mode\n", encoding="utf-8")
+        (ev / "L1.log").write_text("Build completed\nexit code: 0\n", encoding="utf-8")
+        (ev / "L3_fresh.log").write_text("WARNING: --fresh skipped in fast mode\nexit code: 0\n", encoding="utf-8")
         bad_l3 = run_script("label_gate.py", ["machine_checked", "--evidence", str(ev)])
         self.assertEqual(bad_l3.returncode, 1, bad_l3.stdout)
 
@@ -142,9 +142,9 @@ class TestGuardAndAutonomyScripts(unittest.TestCase):
             r["failure_mode"] = fail
             r["falsification_test"] = ftest
         doc["cove_audit"] = [
-            {"question": "Does subadditivity hold without torsion?", "independent_check_cmd": "python check_torsion.py", "blind_answer": "Requires 2-torsion"},
-            {"question": "Is n=1 boundary tight?", "independent_check_cmd": "python check_n1.py", "blind_answer": "Equality holds at n=1"},
-            {"question": "Are edge constants explicit?", "independent_check_cmd": "python check_const.py", "blind_answer": "4K^2 verified"},
+            {"question": "Does subadditivity hold without torsion?", "independent_check_cmd": "python check_torsion.py", "blind_answer": "Requires 2-torsion", "consistent": True},
+            {"question": "Is n=1 boundary tight?", "independent_check_cmd": "python check_n1.py", "blind_answer": "Equality holds at n=1", "consistent": True},
+            {"question": "Are edge constants explicit?", "independent_check_cmd": "python check_const.py", "blind_answer": "4K^2 verified", "consistent": True},
         ]
         sc_path.write_text(json.dumps(doc), encoding="utf-8")
         good = run_script("pattern_triage.py", ["check-scaffold", "--input", str(sc_path), "--require-audit"])
@@ -352,7 +352,7 @@ class TestGuardAndAutonomyScripts(unittest.TestCase):
         ids = {m["id"] for m in json.loads(res.stdout)["matches"]}
         self.assertEqual(len(ids), 12)
 
-        # Verify all 9 skills carry version 3.3.0 and valid relative links.
+        # Verify all 9 skills carry version 3.3.1 and valid relative links.
         import re
         skills_dir = SUITE_ROOT / "skills"
         skill_dirs = sorted(p for p in skills_dir.iterdir() if p.is_dir())
@@ -360,7 +360,7 @@ class TestGuardAndAutonomyScripts(unittest.TestCase):
         for sd in skill_dirs:
             sk = sd / "SKILL.md"
             txt = sk.read_text(encoding="utf-8")
-            self.assertIn('version: "3.3.0"', txt, f"{sk} missing version 3.3.0")
+            self.assertIn('version: "3.3.1"', txt, f"{sk} missing version 3.3.1")
             for rel in re.findall(r"(?:references/[\w.\-]+|\.\./\.\./notes/[\w.\-]+|\.\./math-[\w-]+/SKILL\.md)", txt):
                 target = (sd / rel).resolve()
                 self.assertTrue(target.is_file(), f"Broken link in {sk}: {rel} -> {target}")
@@ -420,7 +420,21 @@ class TestGuardAndAutonomyScripts(unittest.TestCase):
         self.assertIn("cannot self-assign Tier-A", issues)
         self.assertIn("out-of-scope artifact write", issues)
 
-        # Accept valid prover result + write trace -> unlocks V1 in wave 2!
+        # A valid prover result, checked against git, is recorded and unlocks only its verifier (V1).
+        repo = self.tmp / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            r = subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        base = git("rev-parse", "HEAD")
+        (repo / "proofs" / "Generated").mkdir(parents=True)
+        (repo / "proofs" / "Generated" / "L1.lean").write_text("-- L1\n", encoding="utf-8")
         good_res = self.tmp / "good_res.json"
         good_res.write_text(json.dumps({
             "node_id": "L1", "session_id": "w-L1", "role": "prover",
@@ -431,7 +445,8 @@ class TestGuardAndAutonomyScripts(unittest.TestCase):
         }), encoding="utf-8")
         mc_ok = run_script("subagent_dispatch.py", [
             "merge-check", "--packet", str(pkt_path), "--result", str(good_res),
-            "--trace", str(trace), "--write-trace", "--round", "1"
+            "--trace", str(trace), "--write-trace", "--round", "1",
+            "--dag", str(dag), "--worktree", str(repo), "--base", base
         ])
         self.assertEqual(mc_ok.returncode, 0, mc_ok.stdout)
 

@@ -91,7 +91,7 @@ Before promoting any major theorem or merging a full section into `paper.tex`:
 2. Spawn two isolated workers concurrently with distinct `session_id`s (and different model families when available):
    - **`AD-1 (Advocate)`**: given `{statement, proof_artifact, checker_cmd}`, builds the strongest locator-backed case that every hypothesis holds and every step follows.
    - **`AD-2 (Adversary)`**: given the identical stripped packet plus stance *"Start from the assumption that the work is broken somewhere"*, hunts quantifier swaps, vacuous hypotheses, limit-interchange gaps, or hidden circularity.
-3. Feed both JSON outputs into `scripts/adjudicate_gate.py dual-verdict --trigger T1 --ad1 ad1.json --ad2 ad2.json --queue autopilot/escalation-queue.jsonl`.
+3. Feed both JSON outputs into `scripts/adjudicate_gate.py dual-verdict --subject "<claim or section>" --trigger T1 --ad1 ad1.json --ad2 ad2.json --producer-session SID --queue autopilot/escalation-queue.jsonl`.
    - `exit 0 (EXECUTE)`: both `AGREE` with distinct sessions and structured locators → Coordinator merges into `paper.tex` / `facts`.
    - `exit 3 (CONSERVATIVE_DEFAULT)`: any disagreement, missing locator, or isolation error → stays candidate, dissent queued asynchronously, exact `file:line` gap dispatched to a targeted repair worker.
 
@@ -100,16 +100,26 @@ Before promoting any major theorem or merging a full section into `paper.tex`:
 ## 3. Standard Dispatch Loop (Copy-Paste Execution Sequence)
 
 ```bash
-# 1. Compute conflict-free ready wave
-py -3 -I scripts/subagent_dispatch.py ready-batch --dag DAG.json --max-workers 4 --format json
+# 1. Compute conflict-free ready wave (--board keeps it clear of active claims)
+py -3 -I scripts/subagent_dispatch.py ready-batch --dag DAG.json --board task-board.json --max-workers 4 --format json
 
 # 2. Generate stripped packet per ready node (reuse frozen system prefix for cache hit)
 py -3 -I scripts/subagent_dispatch.py packet --dag DAG.json --node L1_entropy --session-id w-r1-L1 --budget-ledger budget.json --prefix-file prefix.txt --out packets/L1.json
 
+# Before launch, the coordinator creates each worktree from a commit that contains all merged dependencies and
+# their audit reports, and records its full ID as BASE (git rev-parse HEAD). Workers must not merge other
+# branches or use submodules. Keep DAG.json, packets/ and the trace outside the worktrees.
+
 # 3. Launch subagents concurrently with packet.brief_prompt (each writes ONLY inside mutable_scope and returns result JSON)
 
-# 4. Validate return, enforce scope & anti-self-labeling, and record trace atomically
-py -3 -I scripts/subagent_dispatch.py merge-check --packet packets/L1.json --result results/L1.json --write-trace --round 1
+# 4. Stop the worker, check the result against the actual files, then record the trace
+#    (merge only the reported commit plus the uncommitted changes that were checked)
+py -3 -I scripts/subagent_dispatch.py merge-check --packet packets/L1.json --result results/L1.json --dag DAG.json --worktree ../wt-L1 --base "$BASE" --write-trace --round 1
+
+# 4b. A proof stays unverified until a verifier/auditor node from another session returns
+#     "audit_verdicts": {"L1_entropy": "PASSED"} for those exact files; FAILED always re-opens it. If a dependency
+#     changes, or loses its audit, results that used it become stale. So does a result whose DAG node is edited
+#     (anything except priority and cost), so make a new packet after editing a node.
 
 # 5. If verifier or falsifier broke an assumption, cascade-reopen affected nodes immediately
 py -3 -I scripts/proof_trace.py invalidate --task MainTheorem --assumption "smooth boundary" --reason "counterexample on Lipschitz corner"
