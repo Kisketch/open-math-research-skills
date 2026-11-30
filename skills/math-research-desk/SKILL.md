@@ -4,7 +4,7 @@ description: >-
   Research desk owning the project skeleton, task board, event log, and session protocol.
   Use when starting or taking over a project, maintaining the board or frontier, or running parallel routes.
   Do NOT use for topic intake, proof-route choice, acceptance grading, or paper writing.
-version: "3.1.0"
+version: "3.2.0"
 ---
 
 # math-research-desk — Research Desk (skeleton owner and dispatch authority)

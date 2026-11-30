@@ -1,4 +1,4 @@
-# Frontier Math Suite v3.1 — Open-Problem Mathematics Research Skills
+# Frontier Math Suite v3.2 — Open-Problem Mathematics Research Skills
 
 Deploy-ready English skill suite for the full workflow of open-problem mathematics research:
 topic intake → literature seminar → breakthrough forging → rigorous verification →

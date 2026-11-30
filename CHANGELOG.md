@@ -1,5 +1,16 @@
 # CHANGELOG — Frontier Math Suite
 
+## v3.2.0 (2026-11-30) — Auto-research learning loop
+
+- `scripts/auto_research.py`: new learn (fail counts + lessons → value deltas) /
+  fanout (K-lane expansion) / adjudicate (WIN/CONTINUE/LOSE/DISCARD by evidence) /
+  converge (recomputable stop rule) / run (one-command full-cycle driver with
+  --execute hook); candidates accepts --learned; decide accepts --fanout.
+- `notes/auto-research.md`: cycle upgraded to LEARN → GAPS → CANDIDATES → DECIDE →
+  FANOUT → EXECUTE → ADJUDICATE → TRACE → CONVERGE, plus the `run` driver contract.
+- math-autopilot step 3 drives via `run` (manual fallback documented); scripts/README
+  documents all eight subcommands. Suite version 3.1.0 → 3.2.0.
+
 ## v3.1.0 (2026-11-30) — Proof archive + reinforced auto-research
 
 - NEW `notes/auto-research.md`: reinforced no-ask auto-research protocol — auto-direction

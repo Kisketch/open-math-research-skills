@@ -4,7 +4,7 @@ description: >-
   Research front desk turning vague interests into precise, source-traceable registry entries.
   Use when selecting topics, hardening statements, or scoring feasibility.
   Do NOT use for full literature audits, proofs, or paper drafting.
-version: "3.1.0"
+version: "3.2.0"
 ---
 # math-intake — Topic Selection and Problem Intake
 

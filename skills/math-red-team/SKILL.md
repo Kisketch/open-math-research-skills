@@ -4,7 +4,7 @@ description: >-
   Hostile independent review and audit loop, from gatekeeper scan to full referee verdict.
   Use when a proof or paper is complete, a step is challenged, or a rebuttal or audit is needed.
   Do NOT use for drafting prose, filling proof gaps, or citation retrieval.
-version: "3.1.0"
+version: "3.2.0"
 ---
 
 # math-red-team — Hostile Review and Audit Loop

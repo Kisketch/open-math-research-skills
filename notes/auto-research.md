@@ -33,34 +33,59 @@ The only halts are machine stops (budget cap, invariant breach, no-progress brea
 they produce a handoff summary + scheduled re-entry, never a question. In every other
 skill, any "ask when missing" fallback is replaced by this protocol during auto-research.
 
-## 2. Auto-direction cycle (GAPS → CANDIDATES → DECIDE → EXECUTE → TRACE)
+## 2. Auto-direction cycle (LEARN → GAPS → CANDIDATES → DECIDE → FANOUT → EXECUTE → ADJUDICATE → TRACE → CONVERGE)
 
-Each round runs exactly one cycle, one direction, inside one attempt-budget slice:
+Each round runs exactly one cycle, inside one attempt-budget slice. One round may
+pursue up to K lanes in parallel (default 2); the loop driver (`run`) repeats the
+cycle until converge/park/budget fires:
 
+0. **LEARN.** Before building candidates, read what history teaches
+   (`auto_research.py learn --task T`): every scope's fail count, partial count,
+   and last lesson become a value delta (3+ same-scope failures deprioritize hard;
+   1–2 failures retry one notch lower with the lesson applied). Lessons are now
+   computed inputs, not prose decorations. The learned file feeds CANDIDATES.
 1. **GAPS.** Read open items from the trace archive (`proof_trace.py gaps --task T`):
    failed scopes, partial scopes, explicitly not-started scopes, and acceptance items
    with no success record. Gaps are data, not verdicts — each carries its lesson/reason.
-2. **CANDIDATES.** Build the direction list (`auto_research.py candidates`): retries of
-   failed scopes, attempts of skipped scopes, next acceptance items, next verification
-   tiers, plus agent-proposed probes (bold-probe kind allowed, scored explicitly low
-   unless precedent says otherwise). Every candidate carries kind, target,
-   expected value, cost estimate, dependency check, and rationale.
-3. **DECIDE.** The script disposes (`auto_research.py decide`): it drops unmet
-   dependencies and over-budget items, ranks by value-then-cost, breaks ties by id,
-   and writes the decision record with every elimination reason. The ranking is binding
-   unless a dual-verdict adjudication overrides it — itself recorded, never silent.
-   No viable candidate is a park-with-event signal (exit 3), never a question.
-4. **EXECUTE.** Run one Explore → Select → Execute → Audit cycle on the chosen direction
-   (independent-thinking.md §1), inside the round's budget slice. Evaluator-is-truth:
+2. **CANDIDATES.** Build the direction list (`auto_research.py candidates --learned L.json`):
+   retries of failed scopes (learned-adjusted), attempts of skipped scopes, next
+   acceptance items, next verification tiers, plus agent-proposed probes (bold-probe
+   kind allowed, scored explicitly low unless precedent says otherwise). Every candidate
+   carries kind, target, expected value, cost estimate, dependency check, and rationale.
+3. **DECIDE.** The script disposes (`auto_research.py decide --fanout K`): it drops unmet
+   dependencies and over-budget items, ranks by learned-value-then-cost, breaks ties by
+   id, and writes the decision record with every elimination reason. The ranking is
+   binding unless a dual-verdict adjudication overrides it — itself recorded, never
+   silent. No viable candidate is a park-with-event signal (exit 3), never a question.
+4. **FANOUT.** Expand the top-K decision lanes (`auto_research.py fanout`): each lane
+   gets its own budget slice and mutable scope; lanes share the frozen prefix and the
+   trace file, nothing else.
+5. **EXECUTE.** Run one Explore → Select → Execute → Audit cycle per lane
+   (independent-thinking.md §1), inside each lane's slice. Evaluator-is-truth:
    programmatic checkers override prose self-review; self-review only triages.
-5. **TRACE.** Close every opened trace with outcome + evidence (failures carry the
+6. **ADJUDICATE.** Score every lane by evidence (`auto_research.py adjudicate`):
+   success+evidence = WIN, partial+evidence = CONTINUE, failure = LOSE, missing = DISCARD.
+   First WIN wins; else first CONTINUE continues; else abandon all with lessons. The
+   losers' lessons feed next round's LEARN — losing lanes are data, not waste.
+7. **TRACE.** Close every opened trace with outcome + evidence (failures carry the
    one-line lesson); mark considered-but-skipped scopes explicitly; log the decision
    to the round log (`auto_research.py log-decision`). Then re-decide — never drift
-   into a second direction on momentum.
+   into a new direction on momentum.
+8. **CONVERGE.** Ask the referee (`auto_research.py converge --window K`): no open gaps
+   with a success on record → contract progress, move on; zero traces at all → park
+   with lesson; otherwise keep going with the progress hash. Convergence is recomputable
+   from the archive, never a feeling.
 
-Deterministic tiebreak order (no stalls, ever): higher expected value → lower cost →
+Deterministic tiebreak order (no stalls, ever): higher learned value → lower cost →
 lexicographically smaller id. A tie is not a reason to ask; it is a reason to take
 the cheaper one and record why.
+
+**One-command driver.** `auto_research.py run --task T --acceptance A.json
+[--rounds N] [--lanes K] [--window K] [--execute CMD]` runs the whole cycle:
+learn → gaps → candidates → decide → fanout → execute-hook per lane → adjudicate →
+log → converge, repeating until converge/park/rounds-exhausted. The `--execute` hook
+receives a JSON plan file and must exit 0 on attempt success; without it, `run` does
+decide-only rounds (dry planning). Every round is replayable from traces + decision log.
 
 ## 3. Auto-reasoning discipline (per direction, automatic)
 
@@ -107,9 +132,9 @@ replays: what was tried, what was skipped, what worked, and why this direction w
 
 | Consumer | Uses |
 |---|---|
-| math-autopilot step 7 | Full cycle: gaps → candidates → decide → execute → trace → log-decision |
+| math-autopilot step 3 | Full cycle via `run` driver (or learn → gaps → candidates → decide → fanout → execute → adjudicate → trace → log-decision → converge when driving manually) |
 | math-idea-forge step 9 | Trace discipline per Lakatos round/checker run; gaps feed next direction |
 | math-verify-chain step 8 | Trace per tier run; coverage report before write-back |
 | math-research-desk step 5 | End-of-session: attach coverage report; frontier deltas cite traced successes |
 | scripts/proof_trace.py | Archive I/O: start / step / done / skip / report / gaps |
-| scripts/auto_research.py | Decision mechanics: candidates / decide / log-decision |
+| scripts/auto_research.py | learn / candidates / decide / fanout / adjudicate / converge / run / log-decision |
