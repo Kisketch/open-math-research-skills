@@ -26,13 +26,24 @@ Subcommands (run with python -I from the suite root):
 Exit codes:
   decide: 0=chosen, 3=parked, 2=error
   run:    0=converged or rounds exhausted (dry/partial), 3=parked, 4=budget/no-progress stop, 2=error
+  others: 0=ok, 1=refused, 2=error (a file or option that cannot be read exactly)
 
 Safety notes:
 - --execute runs the given command with the caller's permissions; there is no sandbox.
-- A nonzero hook exit code is always a failure, whatever status the hook reports.
+- A hook must report a structured result: a JSON object in plan["result_file"] or, if that
+  file does not exist, as its whole output or the last line of its output. It needs "status"
+  (success|partial|failure), and success and partial also need text in "evidence". Anything
+  else is a failure, and so is any nonzero exit code, whatever status the hook reports.
 - Only a scope that reaches DONE-SUCCESS for the first time in the run counts as progress.
-- Candidates that hit stop-loss are dropped unless their acceptance item sets
-  "stop_loss_override" to a reason of at least 10 characters.
+  States come from guard_lib.scope_states, so a success whose inputs changed is STALE (open).
+- Candidates that hit stop-loss are dropped, including probes whose id or target is the stopped
+  scope. This is checked against the trace even without --learned. To allow one, set
+  "stop_loss_override" in that scope's acceptance item to a reason of at least 10 characters.
+  A target reworded as new text is a new route here; use --deadends to look for those.
+- With --budget, a ledger or usage amount that is not a finite, non-negative number stops
+  the run (exit 4). A missing or null amount counts as 0.
+- A damaged trace record stops every command (exit 2). If `run` stops on any error, it
+  records a run_error in the round log and writes the handoff file.
 - WIN, DONE-SUCCESS and "converged" are based on self-reported results. They are not audits,
   and they never replace an independent review.
 """
@@ -40,7 +51,7 @@ import concurrent.futures
 import hashlib
 import importlib.util
 import json
-import math
+import locale
 import os
 import re
 import shlex
@@ -54,20 +65,25 @@ from pathlib import Path
 DEFAULT_TRACE = "verification/proof_traces.jsonl"
 FAIL_PENALTY = 2
 SKIP_RETRY_VALUE = 2
-CAPS = ("rounds", "tokens", "seconds", "cost")
+OPTIONS = {"task", "acceptance", "trace", "probes", "learned", "deadends", "quarantine", "format", "out",
+           "candidates", "max-cost", "fanout", "round-log", "decision", "lanes", "results", "window", "rounds",
+           "budget", "no-progress-limit", "handoff", "escalate", "execute"}
+FLAGS = {"precedent", "parallel", "plateau"}
 STOPWORDS = {
     "the", "a", "an", "of", "to", "in", "for", "and", "or", "with", "via", "by", "on", "is",
     "are", "that", "this", "from", "failed", "failure", "attempt", "route", "conjecture",
 }
 
 
-def _load_gate():
-    """Load the sibling gate by path: `python -I` keeps scripts/ off sys.path."""
-    path = Path(__file__).resolve().with_name("adjudicate_gate.py")
-    spec = importlib.util.spec_from_file_location("fms_adjudicate_gate", path)
+def _load(name: str):
+    """Load a sibling module by path: `python -I` keeps scripts/ off sys.path."""
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().with_name(name + ".py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+guard = _load("guard_lib")
 
 
 def now() -> str:
@@ -80,15 +96,21 @@ def err(msg: str) -> int:
 
 
 def load_json(path_str: str, what: str):
-    p = Path(path_str)
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        print(f"[auto-research] {what} file not found: {p}")
-        sys.exit(2)
-    except json.JSONDecodeError as exc:
-        print(f"[auto-research] {what} file is not valid JSON: {exc}")
-        sys.exit(2)
+    return guard.read_json(path_str, f"{what} file")
+
+
+def load_items(path_str: str, what: str, key: str) -> list:
+    """A list of objects with text ids, either bare or under `key`."""
+    data = load_json(path_str, what)
+    items = data.get(key, []) if isinstance(data, dict) else data
+    if not isinstance(items, list) or not all(
+            isinstance(x, dict) and guard.clean(x.get("id")) and isinstance(x.get("deps", []), list)
+            and all(guard.clean(d) for d in x.get("deps", []))
+            and all(guard.is_amount(x.get(k, 1)) for k in ("value", "cost"))
+            and isinstance(x.get("target", ""), str) for x in items):
+        raise guard.GuardError(f"the {what} file needs a list of objects with a text 'id'; 'deps' must be a list "
+                               "of ids, 'target' must be text, and 'value' and 'cost' must be non-negative numbers")
+    return items
 
 
 def save_json(path_str: str, payload: dict) -> None:
@@ -98,38 +120,16 @@ def save_json(path_str: str, payload: dict) -> None:
 
 
 def append_jsonl(path_str: str, rec: dict) -> None:
-    p = Path(path_str)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
-
-def load_traces(path: Path) -> list:
-    recs = []
-    if not path.is_file():
-        return recs
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            recs.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return recs
+    guard.append_records(Path(path_str), [rec], path_str)
 
 
 def scope_stats(task: str, recs: list) -> dict:
     """Chronological scope -> {state, fails, successes, partials, lessons, evidence, same_cause_streak}."""
-    events = ("trace_start", "trace_step", "trace_done", "trace_skip", "trace_invalidate")
     stats: dict = {}
     for r in recs:
-        if r.get("task") != task:
+        ev, s = r["event"], r["scope"]
+        if r["task"] != task or ev == "trace_audit":
             continue
-        ev = r.get("event")
-        if ev not in events:
-            continue
-        s = r.get("scope", "?")
         st = stats.setdefault(s, {
             "started": False, "fails": 0, "successes": 0, "partials": 0,
             "lessons": [], "evidence": [], "skipped": None,
@@ -168,49 +168,14 @@ def scope_stats(task: str, recs: list) -> dict:
             st["fails"] += 1
             if r.get("reason"):
                 st["lessons"].append(f"invalidated: {r['reason']}")
-    result = {}
-    for s, st in stats.items():
-        ev, lo = st["latest_event"], st["latest_outcome"]
-        if ev == "trace_invalidate" or lo == "invalidated":
-            state = "FAILED"
-        elif ev == "trace_start":
-            state = "UNFINISHED"
-        elif ev == "trace_step":
-            state = "UNFINISHED"  # a step after a close re-opens the scope
-        elif lo == "success":
-            state = "DONE-SUCCESS"
-        elif lo == "partial":
-            state = "PARTIAL"
-        elif lo == "failure":
-            state = "FAILED"
-        elif st["skipped"]:
-            state = "SKIPPED"
-        else:
-            state = "UNFINISHED"
-        result[s] = {"state": state, **st}
-    return result
+    shared = guard.scope_states(task, recs)
+    return {s: {**st, "state": shared[s]["state"]} for s, st in stats.items()}
 
 
 def scope_success(task: str, recs: list) -> tuple[set, dict]:
     stats = scope_stats(task, recs)
     ok = {s for s, st in stats.items() if st["state"] == "DONE-SUCCESS"}
     return ok, {s: st["state"] for s, st in stats.items()}
-
-
-def parse_kv(args: list) -> dict:
-    out: dict = {}
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a in ("--precedent", "--parallel", "--plateau"):
-            out[a[2:]] = True
-            i += 1
-        elif a.startswith("--") and i + 1 < len(args):
-            out[a[2:]] = args[i + 1]
-            i += 2
-        else:
-            i += 1
-    return out
 
 
 def _tokens(text: str) -> set[str]:
@@ -244,23 +209,15 @@ def learned_adjustment(scope: str, st: dict) -> tuple[int, str, bool]:
     return 0, "", False
 
 
-def cmd_learn(kv: dict) -> int:
-    task = kv.get("task", "")
-    if not task:
-        return err("learn requires --task T.")
-    recs = load_traces(Path(kv.get("trace", DEFAULT_TRACE)))
-    stats = scope_stats(task, recs)
+def compute_learned(task: str, recs: list) -> dict:
+    """What the trace says about each scope: value changes, stop-loss and plateau."""
     learned = {}
-    stop_losses = 0
-    total_fails = 0
-    total_ok = 0
-    for s, st in stats.items():
+    stop_losses = total_fails = total_ok = 0
+    for s, st in scope_stats(task, recs).items():
         delta, reason, stop_loss = learned_adjustment(s, st)
-        if stop_loss:
-            stop_losses += 1
+        stop_losses += stop_loss
         total_fails += st["fails"]
-        if st["state"] == "DONE-SUCCESS":
-            total_ok += 1
+        total_ok += st["state"] == "DONE-SUCCESS"
         learned[s] = {
             "state": st["state"], "fails": st["fails"],
             "same_cause_streak": st["same_cause_streak"],
@@ -270,7 +227,15 @@ def cmd_learn(kv: dict) -> int:
             "last_lesson": st["lessons"][-1] if st["lessons"] else "",
         }
     plateau = stop_losses > 0 or (total_fails >= 2 and total_ok == 0)
-    payload = {"task": task, "plateau_detected": plateau, "learned": learned}
+    return {"task": task, "plateau_detected": plateau, "learned": learned}
+
+
+def cmd_learn(kv: dict) -> int:
+    task = kv.get("task", "")
+    if not task:
+        return err("learn requires --task T.")
+    payload = compute_learned(task, guard.load_trace(kv.get("trace", DEFAULT_TRACE)))
+    plateau, learned = payload["plateau_detected"], payload["learned"]
     if kv.get("out"):
         save_json(kv["out"], payload)
     if kv.get("format") == "json":
@@ -284,9 +249,9 @@ def cmd_learn(kv: dict) -> int:
     return 0
 
 
-def apply_learned(base_value: int, scope: str, learned: dict) -> tuple[int, str, bool]:
+def apply_learned(base_value: int, scope: str, learned: dict) -> tuple[int, str]:
     adj = learned.get(scope, {})
-    return max(1, base_value + adj.get("delta", 0)), adj.get("reason", ""), bool(adj.get("stop_loss_triggered"))
+    return max(1, base_value + adj.get("delta", 0)), adj.get("reason", "")
 
 
 def cmd_candidates(kv: dict) -> int:
@@ -295,21 +260,33 @@ def cmd_candidates(kv: dict) -> int:
         return err("candidates requires --task T.")
     if not kv.get("acceptance"):
         return err("candidates requires --acceptance A.json.")
-    acc = load_json(kv["acceptance"], "acceptance")
-    items = acc.get("items", []) if isinstance(acc, dict) else acc
-    recs = load_traces(Path(kv.get("trace", DEFAULT_TRACE)))
+    items = load_items(kv["acceptance"], "acceptance", "items")
+    recs = guard.load_trace(kv.get("trace", DEFAULT_TRACE))
     ok, state = scope_success(task, recs)
     stats = scope_stats(task, recs)
     precedent = bool(kv.get("precedent"))
-    learned_doc = load_json(kv["learned"], "learned") if kv.get("learned") else {}
+    learned_doc = guard.read_object(kv["learned"], "learned file") if kv.get("learned") else {}
     learned = learned_doc.get("learned", {})
+    if not isinstance(learned, dict) or not all(
+            isinstance(x, dict) and type(x.get("delta", 0)) is int and isinstance(x.get("reason", ""), str)
+            for x in learned.values()):
+        raise guard.GuardError("the learned file is invalid; make it again with `learn`")
+    # The trace always counts, so a missing or old --learned file cannot turn stop-loss off.
+    overrides = {guard.text_key(it["id"]): guard.clean(it.get("stop_loss_override")) for it in items}
+    stopped = {guard.text_key(s) for source in (learned, compute_learned(task, recs)["learned"])
+               for s, x in source.items() if x.get("stop_loss_triggered")}
+
+    def is_stopped(*names: str) -> bool:
+        keys = {guard.text_key(n) for n in names} & stopped
+        return any(len(overrides.get(k, "")) < 10 for k in keys)
+
     plateau = bool(kv.get("plateau")) or bool(learned_doc.get("plateau_detected"))
     deadends_path = kv.get("deadends", "")
     quarantine_dir = kv.get("quarantine", "")
 
     gate, corpus = None, []
     if deadends_path or quarantine_dir:
-        gate = _load_gate()
+        gate = _load("adjudicate_gate")
         corpus = gate.collect_corpus(deadends_path, quarantine_dir)
 
     cands = []
@@ -324,26 +301,24 @@ def cmd_candidates(kv: dict) -> int:
         cost = it.get("cost", 1)
         deps = it.get("deps", [])
         cur = state.get(iid)
-        if cur in ("FAILED", "PARTIAL", "UNFINISHED"):
+        if cur in ("FAILED", "PARTIAL", "UNFINISHED", "STALE"):
             kind = "retry-failed"
         elif cur == "SKIPPED":
             kind = "attempt-skipped"
         else:
             kind = "next-acceptance"
-        value, why, stop_loss = apply_learned(base_v if cur != "FAILED" else max(1, base_v - 1),
-                                              iid, learned)
+        value, why = apply_learned(base_v if cur != "FAILED" else max(1, base_v - 1), iid, learned)
         rationale = it.get("tier", it.get("detail", "acceptance item"))
         if why and why != "no adjustment":
             rationale += f" [learned: {why}]"
-        override = str(it.get("stop_loss_override") or "").strip()
-        if stop_loss and len(override) >= 10:
-            stop_loss = False
+        override = overrides[guard.text_key(iid)]
+        if guard.text_key(iid) in stopped and len(override) >= 10:
             rationale += f" [stop-loss override: {override}]"
         cand = {
             "id": iid, "kind": kind, "target": iid,
             "value": value, "cost": cost, "deps": deps,
             "deps_met": all(d in ok for d in deps),
-            "stop_loss_switch": stop_loss, "rationale": rationale,
+            "stop_loss_switch": is_stopped(iid), "rationale": rationale,
         }
         if it.get("pattern_id"):
             cand["pattern_id"] = it["pattern_id"]
@@ -351,19 +326,17 @@ def cmd_candidates(kv: dict) -> int:
 
     for s, st in stats.items():
         if st["state"] == "SKIPPED" and s not in acceptance_ids:
-            value, why, stop_loss = apply_learned(SKIP_RETRY_VALUE, s, learned)
+            value, why = apply_learned(SKIP_RETRY_VALUE, s, learned)
             rationale = "previously skipped scope"
             if why and why != "no adjustment":
                 rationale += f" [learned: {why}]"
             cands.append({"id": f"retry-skipped:{s}", "kind": "attempt-skipped",
                           "target": s, "value": value, "cost": 1, "deps": [],
-                          "deps_met": True, "stop_loss_switch": stop_loss,
+                          "deps_met": True, "stop_loss_switch": is_stopped(s),
                           "rationale": rationale})
 
     if kv.get("probes"):
-        probes = load_json(kv["probes"], "probes")
-        plist = probes.get("probes", []) if isinstance(probes, dict) else probes
-        for p in plist:
+        for p in load_items(kv["probes"], "probes", "probes"):
             bold = bool(p.get("bold"))
             pid = p.get("id", "?")
             probe_text = f"{p.get('target', pid)} {p.get('rationale', '')}"
@@ -377,7 +350,7 @@ def cmd_candidates(kv: dict) -> int:
             default_val = 2 if (precedent and bold) else (1 if bold else 2)
             if bold and plateau:
                 default_val = max(default_val, 4)
-            value, why, stop_loss = apply_learned(p.get("value", default_val), pid, learned)
+            value, why = apply_learned(p.get("value", default_val), pid, learned)
             if bold and plateau:
                 value = max(value, 4)
             rationale = p.get("rationale", "agent-proposed probe")
@@ -390,7 +363,7 @@ def cmd_candidates(kv: dict) -> int:
                 "target": p.get("target", pid), "value": value,
                 "cost": p.get("cost", 1), "deps": p.get("deps", []),
                 "deps_met": all(d in ok for d in p.get("deps", [])),
-                "bold": bold, "stop_loss_switch": stop_loss, "rationale": rationale,
+                "bold": bold, "stop_loss_switch": is_stopped(pid, p.get("target", pid)), "rationale": rationale,
             })
 
     payload = {"task": task, "plateau_detected": plateau, "candidates": cands, "filtered": filtered}
@@ -418,11 +391,11 @@ def rank_key(c: dict):
 def cmd_decide(kv: dict) -> int:
     if not kv.get("candidates"):
         return err("decide requires --candidates candidates.json.")
-    data = load_json(kv["candidates"], "candidates")
+    data = guard.read_object(kv["candidates"], "candidates file")
     task = data.get("task", "?")
-    cands = data.get("candidates", [])
-    max_cost = float(kv["max-cost"]) if kv.get("max-cost") is not None else None
-    fanout = int(kv.get("fanout", "1"))
+    cands = load_items(kv["candidates"], "candidates", "candidates")
+    max_cost = guard.number(kv, "max-cost", None, float)
+    fanout = guard.number(kv, "fanout", 1)
 
     eliminated, viable = [], []
     for c in cands:
@@ -475,7 +448,7 @@ def cmd_decide(kv: dict) -> int:
 def cmd_log_decision(kv: dict) -> int:
     if not kv.get("round-log") or not kv.get("decision"):
         return err("log-decision requires --round-log R.jsonl --decision decision.json.")
-    decision = load_json(kv["decision"], "decision")
+    decision = guard.read_object(kv["decision"], "decision file")
     if "chosen" not in decision and not decision.get("park"):
         return err("decision file carries no chosen direction and no park flag.")
     rec = {"ts": now(), "type": "auto_direction_decision", **decision}
@@ -488,8 +461,8 @@ def cmd_log_decision(kv: dict) -> int:
 def cmd_fanout(kv: dict) -> int:
     if not kv.get("decision"):
         return err("fanout requires --decision decision.json.")
-    lanes_n = int(kv.get("lanes", "3"))
-    decision = load_json(kv["decision"], "decision")
+    lanes_n = guard.number(kv, "lanes", 3)
+    decision = guard.read_object(kv["decision"], "decision file")
     lanes = decision.get("lanes") or ([decision["chosen"]] if decision.get("chosen") else [])
     lanes = lanes[:max(1, lanes_n)]
     if not lanes:
@@ -512,18 +485,22 @@ def cmd_fanout(kv: dict) -> int:
 def cmd_adjudicate(kv: dict) -> int:
     if not kv.get("fanout") or not kv.get("results"):
         return err("adjudicate requires --fanout F.json --results R.json.")
-    fanout = load_json(kv["fanout"], "fanout")
+    fanout = guard.read_object(kv["fanout"], "fanout file")
     results = load_json(kv["results"], "results")
     lanes = fanout.get("lanes", [])
     outs = results.get("results", []) if isinstance(results, dict) else results
-    by_lane = {r.get("lane"): r for r in outs if isinstance(r, dict)}
+    if not isinstance(outs, list) or not all(isinstance(r, dict) and type(r.get("lane")) is int for r in outs):
+        raise guard.GuardError("each result must be an object with a whole-number 'lane'")
+    by_lane = {r["lane"]: r for r in outs}
+    if len(by_lane) != len(outs):
+        raise guard.GuardError("a lane has more than one result")
 
     scored = []
     for lane in lanes:
         n = lane.get("lane")
         r = by_lane.get(n, {})
         status = r.get("status", "missing")
-        evidence = r.get("evidence", "")
+        evidence = guard.clean(r.get("evidence"))
         if status == "success" and evidence:
             score, verdict = 3, "WIN"
         elif status == "partial" and evidence:
@@ -560,7 +537,7 @@ def cmd_adjudicate(kv: dict) -> int:
 
 def progress_hash(task: str, trace_path: Path) -> str:
     """Hash of the scopes that are DONE-SUCCESS; failures, skips and retries do not change it."""
-    ok, _ = scope_success(task, load_traces(trace_path))
+    ok, _ = scope_success(task, guard.load_trace(trace_path))
     return hashlib.sha256("|".join(sorted(ok)).encode("utf-8")).hexdigest()[:16]
 
 
@@ -576,17 +553,16 @@ def windowed_recs(recs: list, task: str, window: int) -> list:
 
 
 def evaluate_convergence(task: str, trace_path: Path, window: int, acc_path: str = "") -> dict:
-    recs = load_traces(trace_path)
+    recs = guard.load_trace(trace_path)
     full_stats = scope_stats(task, recs)
-    win_stats = scope_stats(task, windowed_recs(recs, task, window))
+    in_window = {r["scope"] for r in windowed_recs(recs, task, window)}
     successes = sum(1 for st in full_stats.values() if st["state"] == "DONE-SUCCESS")
     open_gaps = sum(1 for st in full_stats.values()
-                    if st["state"] in ("FAILED", "PARTIAL", "UNFINISHED", "SKIPPED"))
+                    if st["state"] != "DONE-SUCCESS")
     never_started = 0
     acc_total = 0
     if acc_path:
-        acc = load_json(acc_path, "acceptance")
-        items = acc.get("items", []) if isinstance(acc, dict) else acc
+        items = load_items(acc_path, "acceptance", "items")
         acc_total = len(items)
         for it in items:
             iid = it.get("id", "?")
@@ -597,8 +573,6 @@ def evaluate_convergence(task: str, trace_path: Path, window: int, acc_path: str
     if acc_path:
         if acc_total > 0 and never_started == 0 and open_gaps == 0 and successes > 0:
             # Verify every acceptance item actually reached DONE-SUCCESS.
-            acc_items = load_json(acc_path, "acceptance")
-            items = acc_items.get("items", []) if isinstance(acc_items, dict) else acc_items
             if all(full_stats.get(it.get("id", "?"), {}).get("state") == "DONE-SUCCESS" for it in items):
                 converged = True
                 reason = f"all {acc_total} acceptance item(s) DONE-SUCCESS with 0 open gaps"
@@ -608,7 +582,7 @@ def evaluate_convergence(task: str, trace_path: Path, window: int, acc_path: str
             reason = (f"not converged: {successes} done, {open_gaps} open gap(s), "
                       f"{never_started} never-started (acceptance={acc_total}, progress={h})")
     else:
-        win_ok = sum(1 for st in win_stats.values() if st["state"] == "DONE-SUCCESS")
+        win_ok = sum(1 for s, st in full_stats.items() if s in in_window and st["state"] == "DONE-SUCCESS")
         if open_gaps == 0 and successes > 0 and win_ok > 0:
             converged = True
             reason = f"no open gaps with {successes} success(es) on record: contract progress, move on"
@@ -627,7 +601,7 @@ def cmd_converge(kv: dict) -> int:
     task = kv.get("task", "")
     if not task:
         return err("converge requires --task T.")
-    window = int(kv.get("window", "3"))
+    window = guard.number(kv, "window", 3)
     trace_path = Path(kv.get("trace", DEFAULT_TRACE))
     payload = evaluate_convergence(task, trace_path, window, kv.get("acceptance", ""))
     if kv.get("format") == "json":
@@ -652,60 +626,59 @@ def _split_cmd(cmd: str) -> list[str]:
     return parts
 
 
-def _usage(value) -> float:
-    """Usage from a hook; anything that is not finite and non-negative counts as 0."""
+def _parse_hook_output(stdout: bytes, stderr: bytes, rc: int, res_file: Path) -> dict:
+    """A valid structured result, or a failure. A nonzero exit code is always a failure."""
+    tail = stderr.decode("utf-8", "replace").strip().split("\n")[-1][:300]
     try:
-        x = float(value or 0)
-    except (TypeError, ValueError):
-        return 0.0
-    return x if math.isfinite(x) and x >= 0 else 0.0
-
-
-def _parse_hook_output(stdout_text: str, stderr_text: str, rc: int, res_file: Path) -> dict:
-    """Parse a hook result. A nonzero exit code always overrides the reported status."""
-    res = _reported_result(stdout_text, stderr_text, rc, res_file)
-    if rc != 0 and res.get("status") != "failure":
-        res = {**res, "reported_status": res.get("status"), "status": "failure",
-               "lesson": f"execute hook exited with code {rc} but reported '{res.get('status')}'"}
+        res = _reported_result(stdout, res_file)
+    except guard.GuardError as exc:
+        reason = f"execute hook exited with code {rc}" if rc else f"the hook gave no valid result: {exc}"
+        return {"status": "failure", "evidence": tail or f"exit_code={rc}", "lesson": reason}
+    if rc != 0 and res["status"] != "failure":
+        res = {**res, "reported_status": res["status"], "status": "failure",
+               "lesson": f"execute hook exited with code {rc} but reported '{res['status']}'"}
     return res
 
 
-def _reported_result(stdout_text: str, stderr_text: str, rc: int, res_file: Path) -> dict:
-    if res_file.is_file():
+def _decode_output(data: bytes) -> str:
+    """UTF-8 or the system's own encoding (on Windows, programs often use that)."""
+    for encoding in ("utf-8", locale.getpreferredencoding(False)):
         try:
-            obj = json.loads(res_file.read_text(encoding="utf-8"))
-            if isinstance(obj, dict) and obj.get("status"):
-                return obj
-        except (OSError, json.JSONDecodeError):
-            pass
-    lines = [l.strip() for l in stdout_text.splitlines() if l.strip()]
-    if lines:
+            return data.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    raise guard.GuardError("its output is not valid text")
+
+
+def _reported_result(stdout: bytes, res_file: Path) -> dict:
+    """The result file if there is one, else the whole output or its last line."""
+    if os.path.lexists(res_file):
+        res = guard.read_json(res_file, "its result file")
+    else:
+        text = _decode_output(stdout).strip()
         try:
-            obj = json.loads(lines[-1])
-            if isinstance(obj, dict) and obj.get("status"):
-                return obj
-        except json.JSONDecodeError:
-            pass
-    combined = (stdout_text + "\n" + stderr_text).strip()
-    tail = combined.splitlines()[-1] if combined else ""
-    return {
-        "status": "success" if rc == 0 else "failure",
-        "evidence": tail or f"exit_code={rc}",
-        "lesson": "" if rc == 0 else (tail or f"execute hook exited with code {rc}"),
-    }
+            res = guard.parse_json(text, "its output")
+        except guard.GuardError:
+            res = guard.parse_json(text.split("\n")[-1], "the last line of its output")
+    if not isinstance(res, dict) or res.get("status") not in guard.OUTCOMES:
+        raise guard.GuardError(f"it needs a JSON object with 'status' set to one of {'|'.join(guard.OUTCOMES)}")
+    if res["status"] != "failure" and not guard.clean(res.get("evidence")):
+        raise guard.GuardError(f"status '{res['status']}' needs text in 'evidence'")
+    if not all(isinstance(res.get(k, ""), str) for k in ("evidence", "lesson")):
+        raise guard.GuardError("'evidence' and 'lesson' must be text")
+    return res
 
 
 def run_execute_hook(execute_cmd: str, plan: dict, tmp_dir: Path) -> dict:
     with tempfile.NamedTemporaryFile("w", suffix=".json", dir=str(tmp_dir), delete=False,
                                      encoding="utf-8") as f:
-        res_file = tmp_dir / f"hook_res_{plan['round']}_{plan['lane']}.json"
+        res_file = Path(f.name + ".result")
         plan["result_file"] = str(res_file)
         json.dump(plan, f, ensure_ascii=False)
         plan_path = f.name
     try:
-        proc = subprocess.run(_split_cmd(execute_cmd) + [plan_path],
-                              capture_output=True, text=True, timeout=3600)
-        parsed = _parse_hook_output(proc.stdout or "", proc.stderr or "", proc.returncode, res_file)
+        proc = subprocess.run(_split_cmd(execute_cmd) + [plan_path], capture_output=True, timeout=3600)
+        parsed = _parse_hook_output(proc.stdout, proc.stderr, proc.returncode, res_file)
         parsed["exit_code"] = proc.returncode
         return parsed
     except subprocess.TimeoutExpired:
@@ -722,38 +695,31 @@ def run_execute_hook(execute_cmd: str, plan: dict, tmp_dir: Path) -> dict:
                 pass
 
 
-def check_budget_ledger(ledger_path: Path) -> tuple[str, list[str], dict]:
-    """Returns (state: ok|hot|breached, keys, ledger_dict)."""
-    ledger = load_json(str(ledger_path), "budget ledger")
-    caps, used = ledger.get("caps", {}), ledger.get("used", {})
-    breached = [k for k in CAPS if used.get(k, 0) >= caps.get(k, 0) > 0]
-    if breached:
-        return "breached", breached, ledger
-    hot = [k for k in CAPS if caps.get(k, 0) > 0 and used.get(k, 0) >= 0.9 * caps[k]]
-    if hot:
-        return "hot", hot, ledger
-    return "ok", [], ledger
+def budget_stop(ledger_path: Path) -> tuple[str, list[str]]:
+    """(stop label, caps concerned), or ("", []) if the run may continue."""
+    state, keys = guard.budget_state(guard.load_ledger(ledger_path))
+    return {"hot": "budget_90pct_switch", "breached": "budget_cap_breached"}.get(state, ""), keys
 
 
-def update_budget_ledger(ledger_path: Path, rounds_delta: float, tokens_delta: float,
-                         seconds_delta: float, cost_delta: float) -> tuple[str, list[str]]:
-    ledger = load_json(str(ledger_path), "budget ledger")
-    used = ledger.setdefault("used", {k: 0 for k in CAPS})
-    used["rounds"] = used.get("rounds", 0) + rounds_delta
-    used["tokens"] = used.get("tokens", 0) + tokens_delta
-    used["seconds"] = round(used.get("seconds", 0) + seconds_delta, 3)
-    used["cost"] = round(used.get("cost", 0) + cost_delta, 6)
-    save_json(str(ledger_path), ledger)
-    state, keys, _ = check_budget_ledger(ledger_path)
-    return state, keys
+def charge_usage(ledger_path: Path, elapsed: float, results: list) -> tuple[str, list[str]]:
+    """Charge one round. Invalid or overflowing usage is left out of the ledger and stops the run."""
+    amounts, bad = {"rounds": 1, "seconds": elapsed}, []
+    for key in ("tokens", "cost"):
+        values = [0 if r.get(key) is None else r[key] for r in results]
+        total = sum(values) if all(guard.is_amount(v) for v in values) else None
+        if guard.is_amount(total):
+            amounts[key] = total
+        else:
+            bad.append(key)
+    guard.charge_ledger(ledger_path, amounts)
+    return ("budget_invalid_usage", bad) if bad else budget_stop(ledger_path)
 
 
 def write_handoff(path: str, task: str, rnd: int, reason: str, trace_path: Path,
                   conv: dict, extra_note: str = "") -> None:
     if not path:
         return
-    recs = load_traces(trace_path)
-    stats = scope_stats(task, recs)
+    stats = scope_stats(task, guard.load_trace(trace_path))
     lines = [
         f"## Duty handoff summary round-{rnd} ({now()[:10]})",
         f"- Task: `{task}`",
@@ -792,19 +758,35 @@ def _record_escalation(queue_path: str, source: str, outcome: str, dissent: str)
 
 
 def cmd_run(kv: dict) -> int:
-    task = kv.get("task", "")
-    if not task or not kv.get("acceptance"):
+    """Run the loop. Any error leaves a run_error record and a handoff file, then exits 2."""
+    if not kv.get("task") or not kv.get("acceptance"):
         return err("run requires --task T --acceptance A.json.")
+    try:
+        return run_rounds(kv)
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, guard.GuardError) else f"{type(exc).__name__}: {exc}"
+        if kv.get("handoff"):
+            p = Path(kv["handoff"])
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"## Duty handoff summary ({now()[:10]})\n- Task: `{kv['task']}`\n"
+                         f"- Stop / exit trigger: error: {message}\n", encoding="utf-8", errors="backslashreplace")
+        append_jsonl(kv.get("round-log", "rounds.jsonl"),
+                     {"ts": now(), "type": "run_error", "task": kv["task"], "error": message})
+        raise guard.GuardError(f"run stopped: {message}") from exc
+
+
+def run_rounds(kv: dict) -> int:
+    task = kv["task"]
     trace_path = Path(kv.get("trace", DEFAULT_TRACE))
     round_log = kv.get("round-log", "rounds.jsonl")
-    rounds = int(kv.get("rounds", "5"))
-    lanes_n = int(kv.get("lanes", "2"))
-    window = int(kv.get("window", "3"))
+    rounds = guard.number(kv, "rounds", 5)
+    lanes_n = guard.number(kv, "lanes", 2)
+    window = guard.number(kv, "window", 3)
     max_cost = kv.get("max-cost")
     execute_cmd = kv.get("execute", "")
     probes = kv.get("probes", "")
     budget_file = Path(kv["budget"]) if kv.get("budget") else None
-    no_prog_limit = int(kv.get("no-progress-limit", "3"))
+    no_prog_limit = guard.number(kv, "no-progress-limit", 3)
     handoff_path = kv.get("handoff", "")
     escalate_path = kv.get("escalate", "")
     parallel = bool(kv.get("parallel"))
@@ -812,8 +794,20 @@ def cmd_run(kv: dict) -> int:
 
     tmp = Path(tempfile.mkdtemp(prefix="auto-run-"))
     no_prog_streak = 0
-    ever_done, _ = scope_success(task, load_traces(trace_path))
+    ever_done, _ = scope_success(task, guard.load_trace(trace_path))
     last_rnd = 0
+
+    def stop_for_budget(label: str, keys: list, rnd: int, detail: str) -> int:
+        conv_now = evaluate_convergence(task, trace_path, window, kv["acceptance"])
+        append_jsonl(round_log, {"ts": now(), "type": label, "round": rnd, "task": task, "keys": keys,
+                                 "detail": detail})
+        write_handoff(handoff_path, task, rnd, f"{label} on {keys}", trace_path, conv_now, detail)
+        _record_escalation(escalate_path, "T7", f"task {task} stopped: {label} ({keys})", detail or f"keys={keys}")
+        if fmt == "json":
+            print(json.dumps({"status": label, "round": rnd, "keys": keys, **conv_now}, ensure_ascii=False, indent=2))
+        else:
+            print(f"[auto-research] run: {label} on {keys} at round {rnd}; handoff persisted. {detail}".rstrip())
+        return 4
 
     for rnd in range(1, rounds + 1):
         last_rnd = rnd
@@ -827,41 +821,21 @@ def cmd_run(kv: dict) -> int:
             return 0
 
         if budget_file:
-            bstate, bkeys, _ = check_budget_ledger(budget_file)
-            if bstate in ("breached", "hot"):
-                label = "budget_90pct_switch" if bstate == "hot" else "budget_cap_breached"
-                append_jsonl(round_log, {"ts": now(), "type": label, "round": rnd, "task": task, "keys": bkeys})
-                write_handoff(handoff_path, task, rnd, f"{label} on {bkeys}", trace_path, conv)
-                _record_escalation(escalate_path, "T7", f"task {task} stopped: {label} ({bkeys})", f"keys={bkeys}")
-                if fmt == "json":
-                    print(json.dumps({"status": label, "round": rnd, "keys": bkeys, **conv}, ensure_ascii=False, indent=2))
-                else:
-                    print(f"[auto-research] run: {label} on {bkeys} at round {rnd}; handoff persisted.")
-                return 4
+            try:
+                label, keys = budget_stop(budget_file)
+            except guard.GuardError as exc:
+                return stop_for_budget("budget_invalid_ledger", [], rnd, str(exc))
+            if label:
+                return stop_for_budget(label, keys, rnd, "")
 
-        lk = {"task": task, "trace": str(trace_path), "out": str(tmp / f"l{rnd}.json"), "format": "json"}
-        # Compute learned deltas quietly to tmp file.
-        recs = load_traces(trace_path)
-        stats = scope_stats(task, recs)
-        learned_map = {}
-        stop_losses = 0
-        total_fails, total_ok = 0, 0
-        for s, st in stats.items():
-            delta, reason, sl = learned_adjustment(s, st)
-            if sl:
-                stop_losses += 1
-            total_fails += st["fails"]
-            if st["state"] == "DONE-SUCCESS":
-                total_ok += 1
-            learned_map[s] = {"state": st["state"], "fails": st["fails"], "same_cause_streak": st["same_cause_streak"],
-                              "successes": st["successes"], "partials": st["partials"], "delta": delta,
-                              "stop_loss_triggered": sl, "reason": reason or "no adjustment",
-                              "last_lesson": st["lessons"][-1] if st["lessons"] else ""}
-        plateau = bool(kv.get("plateau")) or stop_losses > 0 or (total_fails >= 2 and total_ok == 0)
-        save_json(lk["out"], {"task": task, "plateau_detected": plateau, "learned": learned_map})
+        # Write what the trace teaches to a temporary file, without printing it.
+        learned_path = str(tmp / f"l{rnd}.json")
+        learned_doc = compute_learned(task, guard.load_trace(trace_path))
+        plateau = bool(kv.get("plateau")) or learned_doc["plateau_detected"]
+        save_json(learned_path, {**learned_doc, "plateau_detected": plateau})
 
         ck2 = {"task": task, "acceptance": kv["acceptance"], "trace": str(trace_path),
-               "learned": lk["out"], "out": str(tmp / f"c{rnd}.json"), "format": "json"}
+               "learned": learned_path, "out": str(tmp / f"c{rnd}.json"), "format": "json"}
         if probes:
             ck2["probes"] = probes
         if kv.get("deadends"):
@@ -917,7 +891,6 @@ def cmd_run(kv: dict) -> int:
         elapsed = time.monotonic() - t0
 
         outs = []
-        tok_sum, cost_sum = 0.0, 0.0
         for lane_id, res in hook_outs:
             outs.append({
                 "lane": lane_id,
@@ -925,8 +898,6 @@ def cmd_run(kv: dict) -> int:
                 "evidence": res.get("evidence", ""),
                 "lesson": res.get("lesson", ""),
             })
-            tok_sum += _usage(res.get("tokens"))
-            cost_sum += _usage(res.get("cost"))
 
         save_json(str(tmp / f"r{rnd}.json"), {"results": outs})
         with redirect_stdout(io.StringIO()):
@@ -946,22 +917,18 @@ def cmd_run(kv: dict) -> int:
             _record_escalation(escalate_path, "T6", f"round {rnd} abandon-all-with-lessons",
                                "; ".join(x.get("lesson", "") for x in outs if x.get("lesson")) or "all lanes failed")
 
-        done_now, _ = scope_success(task, load_traces(trace_path))
+        done_now, _ = scope_success(task, guard.load_trace(trace_path))
         no_prog_streak = 0 if done_now - ever_done else no_prog_streak + 1
         ever_done |= done_now
 
         if budget_file:
-            bstate, bkeys = update_budget_ledger(budget_file, 1, tok_sum, elapsed, cost_sum)
-            if bstate in ("breached", "hot"):
-                label = "budget_90pct_switch" if bstate == "hot" else "budget_cap_breached"
-                conv_after = evaluate_convergence(task, trace_path, window, kv["acceptance"])
-                append_jsonl(round_log, {"ts": now(), "type": label, "round": rnd, "task": task, "keys": bkeys})
-                write_handoff(handoff_path, task, rnd, f"{label} on {bkeys}", trace_path, conv_after)
-                if fmt == "json":
-                    print(json.dumps({"status": label, "round": rnd, "keys": bkeys, **conv_after}, ensure_ascii=False, indent=2))
-                else:
-                    print(f"[auto-research] run: {label} after round {rnd} on {bkeys}; handoff persisted.")
-                return 4
+            try:
+                label, keys = charge_usage(budget_file, elapsed, [res for _, res in hook_outs])
+            except guard.GuardError as exc:
+                return stop_for_budget("budget_invalid_ledger", [], rnd, str(exc))
+            if label:
+                return stop_for_budget(label, keys, rnd, "a hook reported an amount that is not a finite, "
+                                       "non-negative number" if label == "budget_invalid_usage" else "")
 
         if no_prog_limit > 0 and no_prog_streak >= no_prog_limit:
             conv_after = evaluate_convergence(task, trace_path, window, kv["acceptance"])
@@ -1006,7 +973,7 @@ def main() -> int:
         print(__doc__)
         return 2
     action = sys.argv[1]
-    kv = parse_kv(sys.argv[2:])
+    kv = guard.parse_options(sys.argv[2:], OPTIONS, FLAGS)
     if action == "candidates":
         return cmd_candidates(kv)
     if action == "decide":
@@ -1025,4 +992,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    guard.run_main(main, "auto-research")

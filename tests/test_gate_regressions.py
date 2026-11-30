@@ -33,11 +33,18 @@ class Base(unittest.TestCase):
         self.addCleanup(self._td.cleanup)
         self.tmp = Path(self._td.name)
 
+    def need(self, make, *args):
+        """Create something that not every file system supports, or skip the test."""
+        try:
+            make(*args)
+        except OSError as exc:
+            self.skipTest(f"not supported by this file system: {exc}")
+
     def assertNoTraceback(self, proc):
         self.assertNotIn("Traceback", proc.stderr, proc.stderr)
 
 
-class TestLabelGate(Base):
+class LabelBase(Base):
     def evidence(self, scan: str) -> Path:
         ev = self.tmp / "ev"
         ev.mkdir(exist_ok=True)
@@ -50,6 +57,8 @@ class TestLabelGate(Base):
     def grade(self, scan: str) -> int:
         return run_script("label_gate.py", ["machine_checked", "--evidence", self.evidence(scan)]).returncode
 
+
+class TestLabelGate(LabelBase):
     def test_nonzero_or_unclear_scans_are_refused(self):
         for scan in ("10 matches\n", "120 hits\n", "3 matches\n", "Main.lean:4: sorry (tree not clean)\n",
                      "", "0 matches\nMain.lean:4: sorry\n", "0 matches\n2 matches\n",
@@ -78,16 +87,25 @@ class TestLabelGate(Base):
         self.assertNoTraceback(r)
 
 
-class TestDispatch(Base):
+class DispatchBase(Base):
     def setUp(self):
         super().setUp()
-        self.trace = self.tmp / "traces.jsonl"
-        self.repo = self.tmp / "repo"
+        self.new_repo()
+
+    def new_repo(self):
+        """Start again with an empty trace and a repository that has one commit."""
+        self.n = getattr(self, "n", 0) + 1
+        self.trace = self.tmp / f"traces{self.n}.jsonl"
+        self.repo = self.tmp / f"repo{self.n}"
         self.repo.mkdir()
         self.git("init", "-q")
         (self.repo / "CLAUDE.md").write_text("rules\n", encoding="utf-8")
-        self.git("add", ".")
-        self.commit("base")
+        (self.repo / ".gitignore").write_text("*.o\nbuild/\n", encoding="utf-8")
+        self.save("base")
+
+    def save(self, msg: str) -> None:
+        self.git("add", "-A")
+        self.commit(msg)
         self.base = self.git("rev-parse", "HEAD").strip()
 
     def git(self, *args) -> str:
@@ -125,7 +143,7 @@ class TestDispatch(Base):
         if worktree:
             args += ["--worktree", self.repo, "--base", self.base]
         if write:
-            args += ["--write-trace"]
+            args += ["--write-trace", "--dag", self.tmp / "dag.json"]
         r = run_script("subagent_dispatch.py", args)
         self.assertNoTraceback(r)
         return r
@@ -158,6 +176,23 @@ class TestDispatch(Base):
         (d / "r.md").write_text(verdict, encoding="utf-8")
         return self.merge(pkt, self.result("A1", sid, ["audits/L1/r.md"], audit_verdicts={"L1": verdict}))
 
+    def submit(self, dag, node, sid, path, pkt=None, **kw):
+        pkt = pkt or self.packet(dag, node, sid)
+        f = self.repo / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(sid + node, encoding="utf-8")
+        r = self.merge(pkt, self.result(node, sid, [path], **kw))
+        if r.returncode == 0:
+            self.save(node)
+        return r
+
+    def invalidate(self, scope, reason="a counterexample was found"):
+        r = run_script("proof_trace.py", ["invalidate", "--task", "T", "--scope", scope,
+                                          "--reason", reason, "--trace", self.trace])
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+
+class TestDispatch(DispatchBase):
     def test_unaudited_proof_never_unlocks_a_dependent_proof(self):
         dag = self.dag(self.NODES)
         self.prove_l1(dag)
@@ -207,27 +242,10 @@ class TestDispatch(Base):
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertNotIn("L2", self.batch(dag))
 
-    CHAIN = NODES + [
+    CHAIN = DispatchBase.NODES + [
         {"id": "A2", "role": "auditor", "deps": ["L2"], "mutable_scope": "audits/L2/", "statement": "audit L2"},
         {"id": "L3", "role": "prover", "deps": ["L2"], "mutable_scope": "proofs/L3/", "statement": "L3"},
     ]
-
-    def submit(self, dag, node, sid, path, pkt=None, **kw):
-        pkt = pkt or self.packet(dag, node, sid)
-        f = self.repo / path
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(sid + node, encoding="utf-8")
-        r = self.merge(pkt, self.result(node, sid, [path], **kw))
-        if r.returncode == 0:
-            self.git("add", ".")
-            self.commit(node)
-            self.base = self.git("rev-parse", "HEAD").strip()
-        return r
-
-    def invalidate(self, scope):
-        r = run_script("proof_trace.py", ["invalidate", "--task", "T", "--scope", scope,
-                                          "--reason", "a counterexample was found", "--trace", self.trace])
-        self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_changed_upstream_proof_makes_verified_results_stale(self):
         dag = self.dag(self.CHAIN)
@@ -319,12 +337,12 @@ class TestDispatch(Base):
         pkt = self.packet(dag, "L1", "w")
         p = self.repo / "proofs" / "L1"
         p.mkdir(parents=True)
-        os.symlink("../../CLAUDE.md", p / "link.md")
+        self.need(os.symlink, "../../CLAUDE.md", p / "link.md")
         r = self.merge(pkt, self.result("L1", "w", ["proofs/L1/link.md"]))
         self.assertEqual(r.returncode, 1, r.stdout)
 
 
-class TestAutoResearch(Base):
+class AutoBase(Base):
     def run_hook(self, body: str, *extra, items=None):
         acc = write_json(self.tmp / "acc.json", {"items": items or [{"id": "A", "value": 5}]})
         hook = self.tmp / "hook.py"
@@ -338,6 +356,8 @@ class TestAutoResearch(Base):
     def rounds(self):
         return [json.loads(x) for x in self.rlog.read_text(encoding="utf-8").splitlines()]
 
+
+class TestAutoResearch(AutoBase):
     def test_nonzero_exit_overrides_reported_success(self):
         for report in ("pathlib.Path(p['result_file']).write_text(r)", "print(r)"):
             with self.subTest(report=report):

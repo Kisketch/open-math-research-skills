@@ -12,10 +12,22 @@ Subcommands (run with python -I from suite root):
 
 Exit codes: 0 = ok/valid; 1 = scaffold rejected (shallow/duplicate); 2 = usage/file error.
 """
+import importlib.util
 import json
 import re
 import sys
 from pathlib import Path
+
+
+def _load_guard():
+    """Load guard_lib.py by path: `python -I` keeps scripts/ off sys.path."""
+    spec = importlib.util.spec_from_file_location("guard_lib", Path(__file__).resolve().with_name("guard_lib.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+guard = _load_guard()
 
 DEFAULT_PATTERNS = Path(__file__).resolve().parent.parent / "notes" / "breakthrough-patterns.md"
 
@@ -77,20 +89,12 @@ STOPWORDS = {
 }
 
 
-def parse_kv(args: list[str]) -> dict:
-    out: dict = {}
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a in ("--require-audit", "--no-cheap-priority"):
-            out[a[2:]] = True
-            i += 1
-        elif a.startswith("--") and i + 1 < len(args):
-            out[a[2:]] = args[i + 1]
-            i += 2
-        else:
-            i += 1
-    return out
+OPTIONS = {
+    "match": {"blocker", "patterns", "failed", "top", "format"},
+    "scaffold": {"task", "statement", "blocker", "patterns", "failed", "out", "format"},
+    "check-scaffold": {"input", "max-overlap", "format"},
+}
+FLAGS = {"match": {"no-cheap-priority"}, "check-scaffold": {"require-audit"}}
 
 
 def parse_patterns(path: Path) -> list[dict]:
@@ -273,17 +277,19 @@ def jaccard(a: str, b: str) -> float:
 
 def validate_scaffold(data: dict, require_audit: bool, max_overlap: float) -> list[str]:
     errors: list[str] = []
-    if len(str(data.get("step_back_obstacle", "")).strip()) < 15:
+    if len(guard.clean(data.get("step_back_obstacle"))) < 15:
         errors.append("step_back_obstacle is missing or too vague (<15 chars)")
 
     ff = data.get("falsification_first") or {}
     if not isinstance(ff, dict) or ff.get("outcome") != "no_counterexample_in_range":
         errors.append("falsification_first outcome must be 'no_counterexample_in_range' "
                       "(pending, unknown and counterexample results are refused)")
-    elif not str(ff.get("tested_range", "")).strip():
+    elif not guard.clean(ff.get("tested_range")):
         errors.append("falsification_first missing tested_range (D9 requires explicit scope)")
 
     routes = data.get("routes") or []
+    if not isinstance(routes, list) or not all(isinstance(r, dict) for r in routes):
+        return errors + ["routes must be a list of objects"]
     if len(routes) < 3:
         errors.append(f"Explore requires >=3 candidate routes, found {len(routes)}")
     if not any(bool(r.get("unconventional")) or r.get("lane") == "bold" for r in routes):
@@ -293,7 +299,7 @@ def validate_scaffold(data: dict, require_audit: bool, max_overlap: float) -> li
     ideas: list[tuple[str, str]] = []
     for idx, r in enumerate(routes, 1):
         rid = r.get("route_id", f"R{idx}")
-        pid = str(r.get("pattern_id", "")).strip()
+        pid = guard.clean(r.get("pattern_id"))
         if not pid:
             errors.append(f"{rid}: missing pattern_id")
         elif pid in seen_patterns:
@@ -301,10 +307,10 @@ def validate_scaffold(data: dict, require_audit: bool, max_overlap: float) -> li
         seen_patterns.add(pid)
         for field in ("core_idea", "blocking_lemma", "failure_mode", "falsification_test"):
             alt = "predicted_failure_mode" if field == "failure_mode" else field
-            val = str(r.get(field) or r.get(alt) or "").strip()
+            val = guard.clean(r.get(field) or r.get(alt))
             if len(val) < 8:
                 errors.append(f"{rid}: missing or trivial {field}")
-        idea = str(r.get("core_idea", "")).strip()
+        idea = guard.clean(r.get("core_idea"))
         if idea:
             ideas.append((rid, idea))
 
@@ -318,18 +324,22 @@ def validate_scaffold(data: dict, require_audit: bool, max_overlap: float) -> li
 
     if require_audit:
         audit = data.get("cove_audit") or []
-        concl = str(data.get("conclusion", "")).strip().lower()
+        if not isinstance(audit, list) or not all(isinstance(q, dict) for q in audit):
+            return errors + ["cove_audit must be a list of objects"]
+        if not isinstance(data.get("conclusion", ""), str):
+            errors.append("conclusion must be text")
+        concl = guard.clean(data.get("conclusion")).lower()
         if len(audit) < 3:
             errors.append(f"CoVe audit requires >=3 independent questions, found {len(audit)}")
         for k, q in enumerate(audit, 1):
-            qtext = str(q.get("question", "")).strip()
+            qtext = guard.clean(q.get("question"))
             if len(qtext) < 12:
                 errors.append(f"CoVe Q{k}: question missing or too short")
             if concl and len(concl) >= 20 and concl in qtext.lower():
                 errors.append(f"CoVe Q{k}: question leaks conclusion text (violates blind check)")
-            if not str(q.get("independent_check_cmd") or q.get("independent_check") or "").strip():
+            if not guard.clean(q.get("independent_check_cmd") or q.get("independent_check")):
                 errors.append(f"CoVe Q{k}: missing independent_check / command")
-            if not str(q.get("blind_answer", "")).strip():
+            if not guard.clean(q.get("blind_answer")):
                 errors.append(f"CoVe Q{k}: missing blind_answer")
             if q.get("consistent") is not True:
                 errors.append(f"CoVe Q{k}: consistent must be true (false or unanswered is refused)")
@@ -340,13 +350,10 @@ def cmd_check_scaffold(kv: dict) -> int:
     if not kv.get("input"):
         print("[pattern-triage] check-scaffold requires --input S.json.")
         return 2
-    p = Path(kv["input"])
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError) as exc:
-        print(f"[pattern-triage] cannot read scaffold JSON: {exc}")
-        return 2
-    max_overlap = float(kv.get("max-overlap", "0.55"))
+    data = guard.read_object(kv["input"], "scaffold")
+    max_overlap = guard.number(kv, "max-overlap", 0.55, float)
+    if not 0 < max_overlap <= 1:
+        raise guard.GuardError("--max-overlap must be above 0 and at most 1")
     errors = validate_scaffold(data, bool(kv.get("require-audit")), max_overlap)
     payload = {"ok": not errors, "errors": errors}
     if kv.get("format") == "json":
@@ -362,11 +369,11 @@ def cmd_check_scaffold(kv: dict) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) < 2 or sys.argv[1] not in ("match", "scaffold", "check-scaffold"):
+    if len(sys.argv) < 2 or sys.argv[1] not in OPTIONS:
         print(__doc__)
         return 2
     action = sys.argv[1]
-    kv = parse_kv(sys.argv[2:])
+    kv = guard.parse_options(sys.argv[2:], OPTIONS[action], FLAGS.get(action, set()))
     if action == "match":
         return cmd_match(kv)
     if action == "scaffold":
@@ -375,4 +382,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    guard.run_main(main, "pattern-triage")

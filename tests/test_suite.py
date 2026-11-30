@@ -446,7 +446,7 @@ class TestGuardAndAutonomyScripts(unittest.TestCase):
         mc_ok = run_script("subagent_dispatch.py", [
             "merge-check", "--packet", str(pkt_path), "--result", str(good_res),
             "--trace", str(trace), "--write-trace", "--round", "1",
-            "--worktree", str(repo), "--base", base
+            "--dag", str(dag), "--worktree", str(repo), "--base", base
         ])
         self.assertEqual(mc_ok.returncode, 0, mc_ok.stdout)
 

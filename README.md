@@ -16,7 +16,7 @@ frontier-math-suite/
 ├── README.md / CHANGELOG.md
 ├── notes/      shared-discipline.md · independent-thinking.md · auto-research.md · full-auto-spec.md · breakthrough-patterns.md
 ├── skills/     9 × math-*/  (SKILL.md + references/)
-├── scripts/    11 guard & autonomy scripts (stdlib-only, python -I safe)
+├── scripts/    11 guard & autonomy scripts + 2 shared modules (stdlib-only, python -I safe)
 └── tests/      unit & end-to-end verification suite
 ```
 
@@ -96,7 +96,8 @@ state only, never the conclusion tier. Minimum citable standard: L2.
 | `proof_trace.py` | Chronological proof-reasoning archive (`start/step/done/skip/invalidate/report/gaps`) with assumption cascade reopen |
 | `pattern_triage.py` | Mechanical Breakthrough-Pattern 1–12 matching & Explore/Audit scaffold orthogonality check |
 | `adjudicate_gate.py` | Isolated AD-1/AD-2 fail-closed dual-verdict gate, append-only `escalation-queue.jsonl`, deadend novelty gate |
-| `subagent_dispatch.py` | Conflict-free waves that also respect active claims; proofs need an independent audit before dependents start; `merge-check` compares results with git changes |
+| `subagent_dispatch.py` | Conflict-free waves that also respect active claims; proofs need an independent audit of those exact files before dependents start; `merge-check` compares the worktree's files with the starting commit |
+| `guard_lib.py`, `worktree_state.py` | Shared code (not commands): strict input, locks, trace state, budget ledgers, and the worktree check |
 | `auto_research.py` | Autonomous loop (`learn → candidates → decide → fanout → run`) with `--budget` 90% switch, no-progress breaker, parallel lanes & handoff |
 
 **Not included:** the external components named in `notes/full-auto-spec.md`, such as

@@ -18,17 +18,34 @@ Evidence convention (files inside --evidence):
 rg_scan.log format (any other non-blank line is refused, and so is an empty file):
   exactly one count line:  "0 matches" | "N hits" | "total: N matches"
   if N > 0, N lines:       "EXEMPT: <file>:<line> <reason, at least 10 characters>"
+  <file> is a relative path without "..". Different spellings of one location count once
+  (./a.lean:1, A.lean:1 and a.lean:01 are all the same location).
+Every log must be valid UTF-8 without NUL characters; PowerShell's UTF-16 output is refused.
 The gate checks these records; it does not run the scan itself.
 Exit codes: 0 = label granted; 1 = downgraded (prints the fallback label); 2 = usage error.
 """
+import importlib.util
 import re
 import sys
 from pathlib import Path
 
+
+def _load_guard():
+    """Load guard_lib.py by path: `python -I` keeps scripts/ off sys.path."""
+    spec = importlib.util.spec_from_file_location("guard_lib", Path(__file__).resolve().with_name("guard_lib.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+guard = _load_guard()
+
 TIER_A = {"machine_checked", "externally_verified", "verified_by_computation"}
 LOWER_LABELS = {"conjectural", "unverified", "accepted_by_review"}
-SCAN_COUNT_PAT = re.compile(r"(?:total:\s*)?(\d+)\s+(?:matches|hits)", re.I)
-SCAN_EXEMPT_PAT = re.compile(r"EXEMPT:\s+(\S+:\d+)\s+(\S.{9,})")
+SCAN_COUNT_PAT = re.compile(r"(?:total:\s*)?([0-9]{1,9})\s+(?:matches|hits)", re.I | re.A)
+SCAN_EXEMPT_PAT = re.compile(r"EXEMPT:\s+(\S+):([0-9]{1,9})\s+(\S.{9,})")
+ANSI_PAT = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+NOT_RUN_PAT = re.compile(r"command not found|not recognized as|no such file or directory", re.I)
 
 AXIOM_ALLOW = {"propext", "Classical.choice", "Quot.sound"}
 CHEAT_PAT = re.compile(r"sorryAx|native_decide|skipKernelTC|implemented_by|unsafeBuiltin|\baxiom\s+\w+")
@@ -37,10 +54,14 @@ FRESH_NEG_PAT = re.compile(r"\b(?:not|no|without|skip(?:ped)?)\s+(?:--\s*)?fresh
 
 
 def read(p: Path) -> str:
+    """The log without colour codes, with "\\r" as a line break. Unreadable logs raise GuardError."""
     try:
-        return p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+        text = guard.decode(p.read_bytes(), p.name)
+    except OSError as exc:
+        raise guard.GuardError(f"cannot read {p.name}: {exc}") from None
+    if "\x00" in text:
+        raise guard.GuardError(f"{p.name} contains NUL characters (is it UTF-16?); save it as UTF-8")
+    return ANSI_PAT.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
 
 
 def check_l2_axioms(l2_text: str) -> list[str]:
@@ -52,6 +73,8 @@ def check_l2_axioms(l2_text: str) -> list[str]:
     if CHEAT_PAT.search(l2_text):
         problems.append("cheat pattern found in L2_axioms.log")
     bracket_lists = re.findall(r"depends on axioms:\s*\[([^\]]*)\]", l2_text, re.I)
+    if len(bracket_lists) != len(re.findall(r"depends on axioms:", l2_text, re.I)):
+        problems.append("L2_axioms.log has an incomplete axiom list")
     disallowed: set[str] = set()
     for block in bracket_lists:
         for tok in block.split(","):
@@ -69,11 +92,19 @@ def check_l2_axioms(l2_text: str) -> list[str]:
     return problems
 
 
+def location(path: str, line: str) -> str:
+    """One spelling per location, or "" if the path is unsafe or the line number is 0."""
+    parts = [x for x in path.replace("\\", "/").split("/") if x not in ("", ".")]
+    if path[:1] in ("/", "\\") or ":" in path or ".." in parts or not parts or int(line) == 0:
+        return ""
+    return guard.text_key("/".join(parts)) + f":{int(line)}"
+
+
 def check_rg_scan(text: str) -> list[str]:
     """Fail closed: one explicit count, and a distinct exemption for every hit."""
     counts: list[int] = []
     exempt: list[str] = []
-    for line in (raw.strip() for raw in text.splitlines()):
+    for line in (raw.strip() for raw in text.split("\n")):
         if not line:
             continue
         count = SCAN_COUNT_PAT.fullmatch(line)
@@ -81,7 +112,10 @@ def check_rg_scan(text: str) -> list[str]:
         if count:
             counts.append(int(count.group(1)))
         elif exemption:
-            exempt.append(exemption.group(1))
+            where = location(exemption.group(1), exemption.group(2))
+            if not where:
+                return [f"rg_scan.log has an invalid location: {line[:80]!r}"]
+            exempt.append(where)
         else:
             return [f"rg_scan.log has an unrecognized line: {line[:80]!r}"]
     if len(counts) != 1:
@@ -114,6 +148,8 @@ def check_machine(ev: Path) -> list:
     else:
         if ERROR_PAT.search(l3_text):
             problems.append("L3_fresh.log shows replay error")
+        if NOT_RUN_PAT.search(l3_text):
+            problems.append("L3_fresh.log shows that the checker did not run")
         if FRESH_NEG_PAT.search(l3_text):
             problems.append("L3_fresh.log indicates --fresh was skipped or disabled")
         elif not re.search(r"--fresh\b|\bfresh\b", l3_text, re.I):
@@ -128,16 +164,8 @@ def main() -> int:
         print(__doc__)
         return 2
     label = sys.argv[1]
-    ev = Path(".")
-    want_l4 = False
-    if "--evidence" in sys.argv:
-        i = sys.argv.index("--evidence") + 1
-        if i >= len(sys.argv):
-            print("[label-gate] --evidence needs a directory.")
-            return 2
-        ev = Path(sys.argv[i])
-    if "--l4" in sys.argv:
-        want_l4 = True
+    options = guard.parse_options(sys.argv[2:], {"evidence"}, {"l4"})
+    ev, want_l4 = Path(options.get("evidence", ".")), bool(options.get("l4"))
 
     if label not in TIER_A | LOWER_LABELS:
         print(f"[label-gate] unknown label '{label}'. Legal: {sorted(TIER_A | LOWER_LABELS)}")
@@ -146,6 +174,14 @@ def main() -> int:
         print(f"[label-gate] '{label}' is not Tier-A; no ladder evidence required.")
         return 0
 
+    try:
+        return grade(label, ev, want_l4)
+    except guard.GuardError as exc:  # unreadable evidence
+        print(f"[label-gate] DOWNGRADE to conjectural: {exc}.")
+        return 1
+
+
+def grade(label: str, ev: Path, want_l4: bool) -> int:
     if label == "verified_by_computation":
         missing = [n for n in ("CERTIFICATE", "RERUN.txt") if not (ev / n).is_file()]
         if missing:
@@ -166,7 +202,7 @@ def main() -> int:
             problems.append("missing L4.log (independent checker)")
         else:
             l4_text = read(l4)
-            if ERROR_PAT.search(l4_text) or re.search(r"\b(?:fail(?:ed)?|reject(?:ed)?)\b", l4_text, re.I):
+            if ERROR_PAT.search(l4_text) or NOT_RUN_PAT.search(l4_text) or re.search(r"\b(?:fail(?:ed)?|reject(?:ed)?)\b", l4_text, re.I):
                 problems.append("L4.log shows failure/rejection")
             elif not re.search(r"\bpass(?:ed)?\b|\bok\b", l4_text, re.I):
                 problems.append("L4.log shows no pass")
@@ -181,4 +217,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    guard.run_main(main, "label-gate")

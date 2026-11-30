@@ -4,11 +4,16 @@
 Enforces full-auto-spec.md §4.1(a), §4.4, §4.5(6), and §5:
 - dual-verdict: isolated AD-1 (advocate) vs AD-2 (adversary); fail-closed to CONSERVATIVE_DEFAULT
   on missing AD-2 or --producer-session, session/family contamination, missing locators,
-  or any DISAGREE. Session IDs are self-reported; the gate only checks that they differ.
+  or any DISAGREE. Session IDs and locators must be text, and null never counts. IDs are
+  printable ASCII without spaces and are compared without case. They are self-reported; the
+  gate only checks that they differ.
 - queue-add / queue-list / queue-resolve: append-only autopilot/escalation-queue.jsonl writer.
-- novelty-check: text-similarity screen against deadends.md & conjectures/bold/. In Markdown
-  tables it compares the route column (or each cell if there is none); Chinese uses character
-  bigrams. It can miss reworded routes, so "novel" never replaces a manual dead-end review.
+  A queue with a damaged record is an error (exit 2), because skipping it could hide an entry.
+- novelty-check: text-similarity screen against deadends.md & conjectures/bold/. It compares
+  single lines, paragraphs and table cells (the route column if there is one), never a whole
+  file; Chinese uses character bigrams. Containment counts only between texts of similar
+  length. An exact repeat always matches, however short, ignoring case, spacing and outer
+  punctuation. It can miss reworded routes, so "novel" never replaces a manual dead-end review.
 
 Subcommands (run with python -I from suite root):
   dual-verdict  --subject S --trigger T1|...|T7|domain1..5 --ad1 A1.json [--ad2 A2.json]
@@ -24,15 +29,36 @@ Subcommands (run with python -I from suite root):
 Exit codes: dual-verdict 0=EXECUTE, 3=CONSERVATIVE_DEFAULT; novelty-check 0=novel, 1=duplicate; 2=usage error.
 """
 import hashlib
+import importlib.util
 import json
 import re
 import sys
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+def _load_guard():
+    """Load guard_lib.py by path: `python -I` keeps scripts/ off sys.path."""
+    spec = importlib.util.spec_from_file_location("guard_lib", Path(__file__).resolve().with_name("guard_lib.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+guard = _load_guard()
 
 VALID_TRIGGERS = {"T1", "T2", "T3", "T4", "T5", "T6", "T7", "domain1", "domain2", "domain3", "domain4", "domain5"}
 QUEUE_TIERS = {"normal", "highest"}
 QUEUE_ACTIONS = {"none", "review", "release", "approve-guard-change"}
+OPTIONS = {
+    "dual-verdict": {"subject", "trigger", "ad1", "ad2", "producer-session", "queue", "round-log", "out", "format"},
+    "queue-add": {"queue", "tier", "source", "mechanism", "outcome", "action", "dissent"},
+    "queue-list": {"queue", "format"},
+    "queue-resolve": {"queue", "entry-id", "status", "note"},
+    "novelty-check": {"candidate", "candidate-file", "deadends", "quarantine", "threshold", "format"},
+}
+FLAGS = {"dual-verdict": {"require-cross-family"}, "queue-list": {"open"}}
 RESOLVE_STATES = {"annotated:approved", "annotated:rejected", "resolved"}
 
 STOPWORDS = {
@@ -45,71 +71,40 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def parse_kv(args: list[str]) -> dict:
-    out: dict = {}
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a in ("--require-cross-family", "--open"):
-            out[a[2:]] = True
-            i += 1
-        elif a.startswith("--") and i + 1 < len(args):
-            out[a[2:]] = args[i + 1]
-            i += 2
-        else:
-            i += 1
-    return out
-
-
 def load_json_arg(arg: str, label: str) -> tuple[dict | None, str]:
     try:
         # Inline JSON must not be probed as a path: some file systems raise an error for it.
-        inline = arg.lstrip().startswith("{")
-        raw = arg if inline else Path(arg).read_text(encoding="utf-8")
-        obj = json.loads(raw)
-        if not isinstance(obj, dict):
-            return None, f"{label}: JSON must be an object"
-        return obj, ""
-    except (OSError, json.JSONDecodeError) as exc:
-        return None, f"{label}: invalid JSON ({exc})"
+        obj = guard.parse_json(arg, label) if arg.lstrip().startswith("{") else guard.read_json(arg, label)
+    except guard.GuardError as exc:
+        return None, str(exc)
+    return (obj, "") if isinstance(obj, dict) else (None, f"{label}: JSON must be an object")
 
 
 def append_jsonl(path: Path, rec: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    guard.append_records(path, [rec], str(path))
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    if not path.is_file():
-        return []
-    out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return out
+    recs = guard.read_records(path, f"queue {path}")
+    for i, r in enumerate(recs, 1):
+        if not guard.clean(r.get("entry_id")) or (r.get("type") != "annotation" and not (
+                all(isinstance(r.get(k), str) for k in ("tier", "status", "source", "required_human_action"))
+                and isinstance(r.get("decision"), dict))):
+            raise guard.GuardError(f"queue {path}: record {i} has a missing or wrongly typed field")
+    return recs
 
 
 def validate_verdict_obj(obj: dict | None, role: str) -> tuple[bool, str]:
     if obj is None:
         return False, f"{role} missing"
-    v = str(obj.get("verdict", "")).upper().strip()
+    v = guard.clean(obj.get("verdict")).upper()
     if v not in ("AGREE", "DISAGREE"):
-        return False, f"{role} bad verdict '{v}' (must be AGREE|DISAGREE)"
+        return False, f"{role} bad verdict {obj.get('verdict')!r} (must be AGREE|DISAGREE)"
     locs = obj.get("locators") or obj.get("reason_ref")
-    if isinstance(locs, list):
-        has_loc = any(str(x).strip() for x in locs)
-    else:
-        has_loc = bool(str(locs or "").strip())
-    if not has_loc:
+    if not guard.clean(locs) and not (isinstance(locs, list) and locs and all(guard.clean(x) for x in locs)):
         return False, f"{role} missing structured locator (file:line / declaration / counterexample ref)"
-    if not str(obj.get("session_id", "")).strip():
-        return False, f"{role} missing session_id for isolation verification"
+    if not guard.valid_session(obj.get("session_id")):
+        return False, f"{role} has no valid session_id for isolation verification (printable ASCII, no spaces)"
     return True, ""
 
 
@@ -158,23 +153,24 @@ def cmd_dual_verdict(kv: dict) -> int:
         reasons.append(m2)
 
     if ok1 and ok2 and ad1 and ad2:
-        s1, s2 = str(ad1["session_id"]).strip(), str(ad2["session_id"]).strip()
+        s1, s2 = guard.session_key(ad1["session_id"]), guard.session_key(ad2["session_id"])
         if s1 == s2:
             reasons.append(f"isolation breach: AD-1 and AD-2 share session_id '{s1}'")
         if not producer_sid:
             reasons.append("isolation unverified: --producer-session is missing")
-        elif producer_sid in (s1, s2):
+        elif not guard.valid_session(producer_sid):
+            reasons.append("isolation unverified: --producer-session is not a valid session ID")
+        elif guard.session_key(producer_sid) in (s1, s2):
             reasons.append(f"isolation breach: adjudicator shares producer session_id '{producer_sid}'")
         if require_cross:
-            f1 = str(ad1.get("model_family", "")).strip().lower()
-            f2 = str(ad2.get("model_family", "")).strip().lower()
+            f1, f2 = (guard.text_key(guard.clean(ad.get("model_family"))) for ad in (ad1, ad2))
             if not f1 or not f2:
                 reasons.append("cross-family check failed: missing model_family (REVIEW_UNAVAILABLE)")
             elif f1 == f2:
                 reasons.append(f"cross-family check failed: AD-1 and AD-2 share family '{f1}'")
 
-    v1 = str(ad1.get("verdict", "")).upper().strip() if (ok1 and ad1) else "UNAVAILABLE"
-    v2 = str(ad2.get("verdict", "")).upper().strip() if (ok2 and ad2) else "UNAVAILABLE"
+    v1 = guard.clean(ad1.get("verdict")).upper() if (ok1 and ad1) else "UNAVAILABLE"
+    v2 = guard.clean(ad2.get("verdict")).upper() if (ok2 and ad2) else "UNAVAILABLE"
 
     if not reasons and v1 == "AGREE" and v2 == "AGREE":
         outcome = "EXECUTE"
@@ -308,7 +304,13 @@ def cmd_queue_resolve(kv: dict) -> int:
 
 
 MIN_CONTAINMENT_TOKENS = 6
+# Containment in a much longer text means little, because a few shared common words would
+# look like a match. So up to 2 times the length any containment counts, up to 4 times only
+# near-total containment does, and beyond that none does.
+MAX_LENGTH_RATIO, MAX_LENGTH_RATIO_IF_FULL, FULL_CONTAINMENT = 2, 4, 0.9
+MIN_TEXT = 12  # shorter text only counts when it is an exact repeat
 ROUTE_HEADERS = {"route", "routes", "approach", "路线", "失败路线"}
+ROUTE_WORDS, REASON_WORDS = ("route", "approach", "路线"), ("reason", "why", "cause", "原因", "理由", "步骤")
 
 
 def tokenize(text: str) -> list[str]:
@@ -323,35 +325,72 @@ def tokenize(text: str) -> list[str]:
 
 
 def similarity(a: str, b: str) -> float:
-    """Max of Jaccard and containment; containment needs enough tokens to be meaningful."""
+    """Max of Jaccard and containment; containment needs enough tokens and similar lengths."""
     sa, sb = set(tokenize(a)), set(tokenize(b))
     if not sa or not sb:
         return 0.0
     common = len(sa & sb)
     score = common / len(sa | sb)
     smaller = min(len(sa), len(sb))
-    if smaller >= MIN_CONTAINMENT_TOKENS:
-        score = max(score, common / smaller)
+    contained, ratio = common / smaller, max(len(sa), len(sb)) / smaller
+    if smaller >= MIN_CONTAINMENT_TOKENS and ratio <= (
+            MAX_LENGTH_RATIO_IF_FULL if contained >= FULL_CONTAINMENT else MAX_LENGTH_RATIO):
+        score = max(score, contained)
     return score
+
+
+def exact_key(text: str) -> str:
+    """Text without case, spacing, list markers or outer punctuation, for finding exact repeats."""
+    t = unicodedata.normalize("NFKC", text).casefold()
+    t = re.sub(r"^\s*(?:[-*+•]|\d+[.)、])\s+", "", t)
+    t = re.sub(r"\s+", "", t)
+    return re.sub(r"^[*_`~'\"“”‘’.,;:!?。,;:!?、]+|[*_`~'\"“”‘’.,;:!?。,;:!?、]+$", "", t)
 
 
 def _cells(line: str) -> list[str]:
     return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
 
 
-def deadend_entries(text: str, name: str) -> list[tuple[str, str]]:
-    """One entry per prose line; for tables, the route column or each cell if there is none."""
-    lines = text.splitlines()
+def _route_column(heads: list[str]) -> int | None:
+    heads = [guard.text_key(h) for h in heads]
+    exact = [i for i, h in enumerate(heads) if h in ROUTE_HEADERS]
+    similar = [i for i, h in enumerate(heads) if any(w in h for w in ROUTE_WORDS)
+               and not any(w in h for w in REASON_WORDS)]
+    return (exact or similar or [None])[0]
+
+
+def text_entries(text: str, name: str) -> list[tuple[str, str]]:
+    """(source, text) for each line, paragraph and table cell, plus table cells of any length.
+
+    closest_entry() uses text shorter than MIN_TEXT only for exact repeats. In a table with a
+    route column, the other cells are also marked as exact-only by a NUL prefix.
+    """
+    lines = text.replace("\r\n", "\n").split("\n")
     out: list[tuple[str, str]] = []
+    paragraph: list[str] = []
+    start = 0
     route_col: int | None = None
     in_table = False
+
+    def end_paragraph() -> None:
+        if len(paragraph) > 1:
+            out.append((f"{name}:L{start}", " ".join(paragraph)))
+        paragraph.clear()
+
     for idx, raw in enumerate(lines, 1):
         s = raw.strip()
         if not (s.startswith("|") and s.endswith("|") and len(s) > 1):
             in_table, route_col = False, None
-            if len(s) >= 12 and not s.startswith("#"):
-                out.append((f"{name}:L{idx}", s))
+            if not s or s.startswith("#"):
+                end_paragraph()
+                continue
+            if not paragraph or re.match(r"(?:[-*+•]|\d+[.)、])\s", s):
+                end_paragraph()
+                start = idx
+            paragraph.append(s)
+            out.append((f"{name}:L{idx}", s))
             continue
+        end_paragraph()
         cells = _cells(s)
         if cells and all(re.fullmatch(r":?-+:?", c) for c in cells):
             continue
@@ -360,36 +399,44 @@ def deadend_entries(text: str, name: str) -> list[tuple[str, str]]:
             in_table = True
             heads = _cells(following) if following.startswith("|") else []
             if heads and all(re.fullmatch(r":?-+:?", c) for c in heads):
-                route_col = next((i for i, c in enumerate(cells) if c.lower() in ROUTE_HEADERS), None)
+                route_col = _route_column(cells)
                 continue
-        if route_col is not None and route_col < len(cells):
-            chosen = [cells[route_col]]
-        else:
-            chosen = [c for c in cells if len(c) >= 12]
-        out.extend((f"{name}:L{idx}", c) for c in chosen if c)
+        for i, c in enumerate(cells):
+            if c:
+                use = route_col is None or route_col >= len(cells) or i == route_col
+                out.append((f"{name}:L{idx}", c if use else "\0" + c))
+    end_paragraph()
     return out
 
 
 def collect_corpus(deadends_path: str, quarantine_dir: str) -> list[tuple[str, str]]:
     corpus: list[tuple[str, str]] = []
+    files: list[tuple[str, Path]] = []
     if deadends_path:
-        dp = Path(deadends_path)
-        if dp.is_file():
-            corpus.extend(deadend_entries(dp.read_text(encoding="utf-8", errors="replace"), dp.name))
+        files.append((Path(deadends_path).name, Path(deadends_path)))
     if quarantine_dir:
-        qd = Path(quarantine_dir)
-        if qd.is_dir():
-            for fp in sorted(qd.rglob("*")):
-                if fp.is_file() and fp.suffix in (".md", ".txt", ".lean", ".py", ".json"):
-                    txt = fp.read_text(encoding="utf-8", errors="replace").strip()
-                    if txt:
-                        corpus.append((str(fp), txt[:2000]))
+        if not Path(quarantine_dir).is_dir():
+            raise guard.GuardError(f"--quarantine directory not found: {quarantine_dir}")
+        files += [(str(fp), fp) for fp in sorted(Path(quarantine_dir).rglob("*"))
+                  if fp.is_file() and fp.suffix in (".md", ".txt", ".lean", ".py", ".json")]
+    for name, fp in files:
+        try:
+            corpus.extend(text_entries(guard.decode(fp.read_bytes(), str(fp)), name))
+        except OSError as exc:
+            raise guard.GuardError(f"cannot read {fp}: {exc}") from None
     return corpus
 
 
 def closest_entry(text: str, corpus: list[tuple[str, str]]) -> tuple[float, str]:
     best_sim, best_src = 0.0, ""
+    key = exact_key(text)
     for src, ref in corpus:
+        exact_only = ref.startswith("\0")
+        ref = ref.lstrip("\0")
+        if key and exact_key(ref) == key:
+            return 1.0, src
+        if exact_only or len(ref) < MIN_TEXT:
+            continue
         sim = similarity(text, ref)
         if sim > best_sim:
             best_sim, best_src = sim, src
@@ -399,19 +446,16 @@ def closest_entry(text: str, corpus: list[tuple[str, str]]) -> tuple[float, str]
 def cmd_novelty_check(kv: dict) -> int:
     cand = kv.get("candidate", "").strip()
     if not cand and kv.get("candidate-file"):
-        cf = Path(kv["candidate-file"])
-        if not cf.is_file():
-            print(f"[adjudicate-gate] candidate file not found: {cf}")
-            return 2
-        cand = cf.read_text(encoding="utf-8", errors="replace").strip()
+        try:
+            cand = guard.decode(Path(kv["candidate-file"]).read_bytes(), "candidate file").strip()
+        except OSError as exc:
+            raise guard.GuardError(f"cannot read the candidate file: {exc}") from None
     if not cand:
         print("[adjudicate-gate] novelty-check requires --candidate TEXT or --candidate-file PATH.")
         return 2
-    threshold = float(kv.get("threshold", "0.60"))
-    for key in ("deadends", "quarantine"):
-        if kv.get(key) and not Path(kv[key]).exists():
-            print(f"[adjudicate-gate] --{key} path not found: {kv[key]}")
-            return 2
+    threshold = guard.number(kv, "threshold", 0.60, float)
+    if not 0 < threshold <= 1:
+        raise guard.GuardError("--threshold must be above 0 and at most 1")
     corpus = collect_corpus(kv.get("deadends", ""), kv.get("quarantine", ""))
     best_sim, best_src = closest_entry(cand, corpus)
     novel = best_sim < threshold
@@ -428,12 +472,11 @@ def cmd_novelty_check(kv: dict) -> int:
 
 
 def main() -> int:
-    actions = ("dual-verdict", "queue-add", "queue-list", "queue-resolve", "novelty-check")
-    if len(sys.argv) < 2 or sys.argv[1] not in actions:
+    if len(sys.argv) < 2 or sys.argv[1] not in OPTIONS:
         print(__doc__)
         return 2
     action = sys.argv[1]
-    kv = parse_kv(sys.argv[2:])
+    kv = guard.parse_options(sys.argv[2:], OPTIONS[action], FLAGS.get(action, set()))
     if action == "dual-verdict":
         return cmd_dual_verdict(kv)
     if action == "queue-add":
@@ -446,4 +489,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    guard.run_main(main, "adjudicate-gate")

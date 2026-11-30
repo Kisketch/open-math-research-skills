@@ -2,38 +2,75 @@
 
 ## v3.3.1 (2026-11-30) — Gate fixes (fail closed)
 
+This version fixes the problems found by a first code review. An independent review of those
+fixes then found 18 more groups of problems, which are fixed below.
+
 **Behavior changes** (update any callers):
-- `subagent_dispatch.py merge-check --write-trace` now requires `--worktree` and `--base`. It compares all
-  committed, staged, unstaged and untracked changes with the allowed scope and declared artifacts, and
-  refuses `..`, absolute paths and symlinks that leave the scope. Git-ignored files are not checked.
-- Prover, explorer and writer results no longer count as verified until a verifier or auditor from another
-  session passes that exact submission (`audit_verdicts`). A failed audit re-opens the scope. If a dependency
-  changes, results that used it, including its audits, become stale. Traces written before this version have
-  no session or version data, so that work must be redone and audited.
-- `ready-batch --board` respects the scopes of active claims; a claim with an unknown scope blocks the batch.
-- `label_gate.py` previously accepted "10 matches" as zero. It now needs one exact count and a separate
-  exemption for each hit, and refuses empty scans, unrecognized lines and unknown labels.
-- `auto_research.py`: a nonzero hook exit code is always a failure, and a hook that cannot start is recorded
-  as one. Failures and retries no longer reset the no-progress breaker, and stop-loss candidates are dropped
-  unless a `stop_loss_override` reason is recorded. Invalid usage values from hooks count as 0, and rounds
-  are no longer sorted as text.
-- `adjudicate_gate.py dual-verdict` without `--producer-session` falls back to CONSERVATIVE_DEFAULT.
-  `novelty-check` compares route columns, splits Chinese text into bigrams and refuses missing paths;
-  `auto_research.py` uses the same comparison. It can still miss reworded routes. Inline JSON is no longer
-  checked as a file path, which wrongly rejected it on some file systems (such as sshfs).
-- `claim_gate.py` holds a cross-process file lock from read to write. Previously, two processes could both
-  claim the same entry, or overwrite each other's claims.
-- `budget_enforcer.py` refuses unknown actions and options, negative, NaN or infinite amounts, and `init` on
-  an existing ledger.
+- `subagent_dispatch.py merge-check --write-trace` now requires `--dag`, `--worktree` and `--base`. `--base`
+  must be the full ID of the commit the worker started from, and the packet must match the DAG. It refuses `..`,
+  absolute paths, `.git`, names that Windows would change, symlinks that leave the scope, submodules in scope,
+  and scopes that overlap the shared read-only files.
+- Changes are found by the new `worktree_state.py`, which does not trust anything the worker controls. It reads
+  every file on disk, checks the hashes of the base commit and its trees, and also compares the index and the
+  current commit with the base. The worker's index flags, replace refs, tags, file times, exclude files, filters
+  and other git config cannot hide a change, and no command from that config runs. Not checked: files ignored by
+  `.gitignore` files (a new or changed `.gitignore` is itself reported), uncommitted executable-bit changes, and
+  CRLF versus LF. Sparse checkouts and files rewritten by git filters (such as Git LFS) are refused.
+- Prover, explorer and writer results stay unverified until a verifier or auditor passes them
+  (`audit_verdicts`), from a session that never submitted that scope. A submission records a hash of every tracked
+  or non-ignored file in its scope. An audit covers only that submission and those files: `merge-check` refuses a
+  result if the files of anything it used or audited, directly or indirectly, differ from their recorded hashes.
+  With `--worktree`, `ready-batch` and `packet` check this too; without it, changed files are found only at
+  `merge-check`.
+- A `FAILED` verdict re-opens the scope whatever the result's `status`, even after another audit passed it;
+  `PASSED` needs `status: success`. An audit stops counting if the audit itself, or anything else it used, is
+  invalidated or changes. A result becomes `STALE` if a result it used changes or is no longer verified. All three
+  trace scripts now share these rules (`guard_lib.py`), and `STALE` is an open gap. Checking a large graph no
+  longer takes exponential time or exceeds the recursion limit.
+- Traces written before this version have no session, version or file data, so that work must be redone and
+  audited.
+- Trace and queue records are split only at line feeds, so U+2028, U+2029 and U+0085 in a text field no longer
+  split a record. A damaged record now stops every command that reads the file (exit 2) instead of being skipped;
+  repair it by hand. `proof_trace.py report` and `gaps` can therefore exit 2. Writers lock the file, and write all
+  of their records or none.
+- DAGs and task boards are checked as a whole. An unknown or null role, a duplicate id or a wrongly typed field is
+  an error (exit 2). An active claim whose scope is missing, null or not a path blocks the batch.
+- Null or wrongly typed values never count as evidence, locators, answers, sessions or model families. Claim tiers
+  must match exactly. Session IDs must be printable ASCII without spaces and are compared without case.
+- All of these scripts except `claim_gate.py` (which has no options) refuse unknown, repeated or incomplete options.
+  A value that starts with `--` must be written as `--name=VALUE`.
+- `label_gate.py` previously accepted "10 matches" as zero. It now needs one exact count and a separate exemption
+  for each hit, counting different spellings of a location once. It refuses unknown labels, logs that are not UTF-8
+  or contain NUL characters (such as UTF-16), errors hidden by colour codes or carriage returns, incomplete axiom
+  lists, and checkers that were not found.
+- `auto_research.py`: a hook must report a valid structured result (see the script's notes). Missing output, plain
+  text and damaged JSON are now failures, and so is any nonzero exit code, or a hook that cannot start. Failures and
+  retries no longer reset the no-progress breaker. Stop-loss is always checked against the trace and covers probes
+  whose id or target is the stopped scope, unless its acceptance item records a `stop_loss_override` reason. A probe
+  whose target is reworded as new text counts as a new route. With `--budget`, invalid usage or an invalid ledger
+  stops the run (exit 4). If `run` stops on an error, it records it and writes the handoff file.
+- `adjudicate_gate.py dual-verdict` without `--producer-session` falls back to CONSERVATIVE_DEFAULT. Inline JSON is
+  no longer checked as a file path, which wrongly rejected it on some file systems (such as sshfs).
+- `novelty-check` compares route columns, lines and paragraphs instead of whole files, so a long note no longer
+  matches unrelated routes. It splits Chinese text into bigrams, finds exact repeats of any length, and refuses
+  missing paths. `auto_research.py` uses the same comparison. It can still miss reworded or shortened routes.
+- `claim_gate.py` and `budget_enforcer.py` hold a cross-process lock from read to write. Previously, two processes
+  could claim the same entry, and concurrent updates could be lost.
+- `budget_enforcer.py` refuses unknown actions, negative, NaN or infinite amounts, invalid ledgers, and `init` on an
+  existing ledger.
 - `pattern_triage.py check-scaffold` requires a `no_counterexample_in_range` outcome; with `--require-audit`,
   every answer must also have `"consistent": true`.
-- `proof_trace.py` and `auto_research.py`: a step added after a scope is closed re-opens it.
+- A step added after a scope is closed re-opens it.
 
 Other changes:
-- NEW `tests/test_gate_regressions.py`. The reported failures were reproduced on v3.3.0 before the fixes.
-  Two tests in `tests/test_suite.py` relied on the old unsafe behavior and were updated.
-- The READMEs now say which external guards are not included and what the scripts cannot check.
+- NEW `scripts/guard_lib.py` and `scripts/worktree_state.py`: shared code, not commands.
+- NEW `tests/test_gate_regressions.py` and `tests/test_review_regressions.py`, which cover the problems found by the
+  two reviews. In `tests/test_suite.py`, two tests now supply the arguments and answers that are required, and a third
+  checks the new version number.
+- The READMEs now say which external guards are not included and what the scripts cannot check. The dual-verdict
+  example in the relay docs now includes the required `--subject`.
 - All 9 `SKILL.md` versions: `3.3.0` → `3.3.1`.
+- Not tested on Windows or macOS.
 
 ## v3.3.0 (2026-11-30) — Hardened autonomy, deep-thinking gates & invariant fixes
 
