@@ -4,7 +4,7 @@ description: >-
   Research desk owning the project skeleton, task board, event log, and session protocol.
   Use when starting or taking over a project, maintaining the board or frontier, or running parallel routes.
   Do NOT use for topic intake, proof-route choice, acceptance grading, or paper writing.
-version: "3.2.0"
+version: "3.3.0"
 ---
 
 # math-research-desk — Research Desk (skeleton owner and dispatch authority)
@@ -24,7 +24,7 @@ Emphasis: D4 skeleton and handoff set, D3 event enums and provenance, D2 result 
 
 ## Independent-thinking protocol
 
-Independent operator: the desk owns the skeleton and dispatch authority; all other skills reference skeleton paths and keep no copies. Each round pick at most 3 doors (run literature and computation in parallel) and saturate each before opening new ones, logging immediately. When the map stops changing, saturate-then-escalate up the ladder and continue — never stall.
+Independent operator: the desk owns the skeleton and dispatch authority; all other skills reference skeleton paths and keep no copies. Each round pick at most 3 doors (run literature and computation in parallel via `../math-subagent-relay/SKILL.md` + `scripts/subagent_dispatch.py`) and saturate each before opening new ones, logging immediately. When the map stops changing, saturate-then-escalate up the ladder and continue — never stall.
 Load when: running Explore → Select → Execute → Audit rounds → `../../notes/independent-thinking.md`
 
 ## Workflow
@@ -37,7 +37,7 @@ Load when: running Explore → Select → Execute → Audit rounds → `../../no
    Load when: maintaining the board → references/board-and-ledger.md
 4. **Event log.** Append-only `events.jsonl` with the nine fixed enums; synonyms rejected to prevent timeline splits; deterministic writes; the sole schema home is board-and-ledger section 3, never copied here.
    Load when: writing events or running frontier contradiction checks → references/board-and-ledger.md
-5. **Session protocol.** Start (read START_HERE plus log tail, build dashboard, pick doors) → middle (attack loop, immediate logging, verbatim archived reports with provenance) → end (update SOTA and frontier, run consistency checks, report numeric frontier deltas). At session end, attach the proof-trace coverage report (`scripts/proof_trace.py report`) so frontier deltas cite traced successes, not prose claims.
+5. **Session protocol.** Start (read START_HERE plus log tail, surface non-blocking `scripts/adjudicate_gate.py queue-list --open`, build dashboard, pick doors) → middle (attack loop, immediate logging, verbatim archived reports with provenance) → end (update SOTA and frontier via `scripts/frontier.py`, run consistency checks, report numeric frontier deltas). At session end, attach the proof-trace coverage report (`scripts/proof_trace.py report`) so frontier deltas cite traced successes, not prose claims.
    Load when: session start or end → references/session-protocol.md; proof-trace coverage → `../../notes/auto-research.md`
 6. **Handoff and resumption.** Five-piece set (START_HERE, RESULT, PROBLEM, FACTS.ref, FRONTIER) resumes without conversation history; UNRESOLVED stays UNRESOLVED per D2; saturation escalates up the ladder.
    Load when: handing off or escalating → references/board-and-ledger.md and references/wiki-layers.md

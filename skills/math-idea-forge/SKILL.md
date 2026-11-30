@@ -4,7 +4,7 @@ description: >-
   Idea forge generating conjectures and proof/search strategies via Lakatos loop plus ToT/GoT.
   Use when triaging stuck proofs, routing prove/search lanes, or running counterexample searches.
   Do NOT use for acceptance grading, paper writing, or final adjudication of truth.
-version: "3.2.0"
+version: "3.3.0"
 ---
 
 # math-idea-forge — Idea Forge
@@ -24,7 +24,7 @@ Follow `../../notes/shared-discipline.md` (D1–D10) throughout. This skill emph
 
 ## Independent-thinking protocol
 
-Step back before acting: name the single key obstacle first. Then Explore 3 routes including 1 unconventional (core idea / key obstacle / failure mode each; no final answer this round) → Select one with written elimination reasons → Execute with per-step premise checks → Audit with an independent skeptic pass. Bold-lane round allowed when mapping misses, no precedent exists, or mainline plateaus; record why bold was invoked.
+Step back and falsify first: name the single key obstacle first, run small/degenerate falsification checks (`n=0,1,2`, boundary equality, vacuity), and query `scripts/pattern_triage.py match --blocker "..."` (Pattern 10 cheap-clever priority first). Then Explore 3 orthogonal routes across distinct patterns including 1 unconventional/bold route (`pattern_triage.py scaffold` / `check-scaffold`; reject near-duplicate deadends with `adjudicate_gate.py novelty-check`) → Select one tackling the hardest blocking lemma first with explicit elimination reasons → Execute step by step → Audit with CoVe (`check-scaffold --require-audit`). Bold-lane round allowed when mapping misses, no precedent exists, or mainline plateaus.
 Load when: running Explore → Select → Execute → Audit rounds → `../../notes/independent-thinking.md`
 
 ## Workflow
@@ -33,7 +33,7 @@ Load when: running Explore → Select → Execute → Audit rounds → `../../no
    Load when: entering triage or freezing goals → references/lakatos-loop.md
 2. **Lakatos loop.** Naive conjecture → attempt → obstruction/counterexample → refined theorem → rigorous proof → post-rigorous intuition. Each round: Skeptic Pass, refinement moves (weaken conclusion / strengthen hypotheses / restrict class / equalities to inequalities), five-variant lattice (toy/weak/base/strong/analogous) with failure budget 0–5. Contract: do not claim theorem-true until counterexample search is addressed and its range recorded.
    Load when: running any loop round, stuck triage (section 14 mapping), or bold round (section 16) → references/lakatos-loop.md
-3. **ToT/GoT search layer.** Nodes are intermediate steps; BFS proposes, sure/likely/impossible tiers assess with one few-shot example each, top-k prunes; env numbering enables backtracking and branching. Propose for cheap enumeration, sample for divergence. Aggregate merges, ValidateAndImprove retries at most 3, KeepBestN caps explosion; export JSON thought graph per step.
+3. **ToT/GoT search layer.** Nodes are intermediate steps; BFS proposes, sure/likely/impossible tiers assess with one few-shot example each, top-k prunes; env numbering enables backtracking and branching. Propose for cheap enumeration, sample for divergence. Aggregate merges, ValidateAndImprove retries at most 3, KeepBestN caps explosion; export JSON thought graph per step. When dispatching parallel Explore/Falsify/Lemma-DAG subagents, use `../math-subagent-relay/SKILL.md` (`scripts/subagent_dispatch.py`).
    Load when: diverging, pruning, or branching → references/tot-got-search.md
 4. **Prove lane: library-first hard gate.** Before proving, run at least 2 search tools (lean_local_search / leansearch / loogle / leanfinder / hammer_premise decision tree) and record the working path; verify every found name by signature. Follow Formalize → Retrieve → Generate → Verify → Iterate; on failure switch paths, never patch endlessly. Hardest step first; prove n=1 scaffolding explicitly first.
    Load when: writing prove-lane proofs → references/prove-lane-lean.md
@@ -45,7 +45,7 @@ Load when: running Explore → Select → Execute → Audit rounds → `../../no
    Load when: running evolution, regression, or constant identification → references/search-lane-checker.md
 8. **Probes, stop-loss, and exit.** Gowers methods 1–4 direct, 5–7 wide-net plus human prune, no open-ended autonomy. Two or more perfunctory reductions trigger stop-loss: change perspective, change lane, or escalate; never grind in place. AI outputs interpretable clues only, never self-declared theorems. Every candidate exits via math-verify-chain L1→L4; failures stay conjectural; dead ends logged as deadend with one-line lesson and refutes edge.
    Load when: probing, stop-loss, status ladder (section 12), or exit grading → references/lakatos-loop.md
-9. **Proof-reasoning archive (trace what was done, what was missed, what worked).** Every Lakatos round and every checker run opens a trace (`scripts/proof_trace.py start`) and closes it (`done` with outcome success/failure/partial + one-line lesson on failure; `skip` with an explicit reason; `step` with assumption/because/would-change-if). A run without a closed trace counts as not run. Before choosing the next direction, read gaps (`proof_trace.py gaps --task T`) — failed/partial/unfinished/skipped/not-started scopes are the input to auto-direction; unlogged gaps are forbidden.
+9. **Proof-reasoning archive (trace what was done, what was missed, what worked).** Every Lakatos round and every checker run opens a trace (`scripts/proof_trace.py start`) and closes it (`done` with outcome success/failure/partial + one-line lesson on failure; `skip` with an explicit reason; `step` with assumption/because/would-change-if; `invalidate` when an assumption breaks to reopen dependent scopes). A run without a closed trace counts as not run. Before choosing the next direction, read gaps (`proof_trace.py gaps --task T --acceptance A.json`) — failed/partial/unfinished/skipped/not-started scopes feed auto-direction.
    Load when: running auto-research rounds → `../../notes/auto-research.md` (protocol); trace I/O → `../../scripts/` via `scripts/README.md`
 
 ## Checkpoints

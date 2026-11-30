@@ -4,7 +4,7 @@ description: >-
   Evidence-bound mathematical writing workshop, from evidence ledger to submission-ready LaTeX.
   Use when verified results must become papers, or when polishing prose and managing BibTeX.
   Do NOT use for adversarial review, filling proof gaps, or retrieval and novelty audits.
-version: "3.2.0"
+version: "3.3.0"
 ---
 
 # math-paper-craft — Evidence-Bound Writing Workshop
@@ -28,7 +28,7 @@ Load when: running Explore → Select → Execute → Audit rounds → `../../no
 
 ## Workflow
 
-1. **Evidence ledger first.** Confirm graded `verification/VERIFICATION_REPORT.md`, the `survey/` registry, and a ready `writing/` directory; build `writing/evidence_ledger.json` with S/C/N/M/O/R classes carrying `verification_state` and `evidence_locator`; every theorem, lemma, and assertion carries exactly one of three anchors: (a) Lean proof path plus L1–L4 level, (b) registry Source ID, or (c) `\unproven{}` tag; final-stage `used_in_final` entries must all be terminal.
+1. **Evidence ledger first.** Confirm graded `verification/VERIFICATION_REPORT.md`, the `survey/` registry, and a ready `writing/` directory; build `writing/evidence_ledger.json` with S/C/N/M/O/R classes carrying `verification_state` and `evidence_locator`; every theorem, lemma, and assertion carries exactly one of three anchors: (a) Lean proof path plus L1–L4 level, (b) registry Source ID, or (c) `\unproven{}` tag; final-stage `used_in_final` entries must all be terminal. When running incremental drafting alongside ongoing proving/verifying (Shadow Pipeline), assemble isolated fragments strictly via `../math-subagent-relay/SKILL.md` so only the Coordinator edits `paper.tex`.
 Load when: building or consulting the ledger → references/evidence-ledger.md
 2. **Evidence-gated drafting.** Admit only user materials, verified retrieval, and number-and-name-free common knowledge; model memory is never a source; unsourced claims go retrieve, rewrite, or delete with no placeholders; bind every factual sentence as `[claim:Cxxx][evidence:Exxx]`; stop writing the moment a red-flag rule fires.
 Load when: drafting sentence by sentence → references/evidence-ledger.md

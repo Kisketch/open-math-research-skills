@@ -23,7 +23,9 @@ from pathlib import Path
 TIER_A = {"machine_checked", "externally_verified", "verified_by_computation"}
 
 AXIOM_ALLOW = {"propext", "Classical.choice", "Quot.sound"}
-CHEAT_PAT = re.compile(r"sorryAx|native_decide|skipKernelTC|implemented_by|unsafeBuiltin|axiom\s+\w+")
+CHEAT_PAT = re.compile(r"sorryAx|native_decide|skipKernelTC|implemented_by|unsafeBuiltin|\baxiom\s+\w+")
+ERROR_PAT = re.compile(r"(?:^|\n)\s*(?:[^\n]*:\d+:\d+:\s*error:|error:|build failed|lake (?:build )?failed|failed with exit)", re.I)
+FRESH_NEG_PAT = re.compile(r"\b(?:not|no|without|skip(?:ped)?)\s+(?:--\s*)?fresh\b|\bfresh\s+(?:skipped|disabled|false)\b", re.I)
 
 
 def read(p: Path) -> str:
@@ -31,6 +33,32 @@ def read(p: Path) -> str:
         return p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def check_l2_axioms(l2_text: str) -> list[str]:
+    problems: list[str] = []
+    if not l2_text.strip():
+        return ["L2_axioms.log is empty"]
+    if ERROR_PAT.search(l2_text):
+        problems.append("L2_axioms.log contains Lean error output")
+    if CHEAT_PAT.search(l2_text):
+        problems.append("cheat pattern found in L2_axioms.log")
+    bracket_lists = re.findall(r"depends on axioms:\s*\[([^\]]*)\]", l2_text, re.I)
+    disallowed: set[str] = set()
+    for block in bracket_lists:
+        for tok in block.split(","):
+            name = tok.strip()
+            if name and name not in AXIOM_ALLOW:
+                disallowed.add(name)
+    tokens = set(re.findall(r"[A-Za-z0-9_.']+", l2_text))
+    suspicious = {a for a in tokens if ("Ax" in a or "sorry" in a.lower() or "native" in a.lower())} - AXIOM_ALLOW
+    disallowed |= suspicious
+    if disallowed:
+        problems.append(f"non-whitelisted axioms present in L2_axioms.log: {sorted(disallowed)}")
+    has_marker = bool(bracket_lists) or ("does not depend on any axioms" in l2_text.lower()) or bool(tokens & AXIOM_ALLOW)
+    if not has_marker:
+        problems.append("L2_axioms.log missing recognizable axiom audit output")
+    return problems
 
 
 def check_machine(ev: Path) -> list:
@@ -41,17 +69,28 @@ def check_machine(ev: Path) -> list:
             problems.append(f"missing {f.name}")
     if problems:
         return problems
-    if "--fresh" not in read(l3).lower() and "fresh" not in read(l3).lower():
-        problems.append("L3 log shows no --fresh replay (acceptance requires --fresh)")
-    axioms = set(re.findall(r"[A-Za-z0-9_.']+", read(l2)))
-    unknown = {a for a in axioms
-               if ("Ax" in a or "sorry" in a.lower() or "native" in a.lower())}
-    if CHEAT_PAT.search(read(l2)) or CHEAT_PAT.search(read(l1)):
-        problems.append("cheat pattern found in L1/L2 logs")
-    if unknown - AXIOM_ALLOW and "sorryAx" in read(l2):
-        problems.append("non-whitelisted axioms present (see L2 log)")
+    l1_text, l2_text, l3_text = read(l1), read(l2), read(l3)
+    if not l1_text.strip():
+        problems.append("L1.log is empty")
+    elif ERROR_PAT.search(l1_text):
+        problems.append("L1.log shows build/compilation error")
+    if CHEAT_PAT.search(l1_text):
+        problems.append("cheat pattern found in L1.log")
+
+    problems.extend(check_l2_axioms(l2_text))
+
+    if not l3_text.strip():
+        problems.append("L3_fresh.log is empty")
+    else:
+        if ERROR_PAT.search(l3_text):
+            problems.append("L3_fresh.log shows replay error")
+        if FRESH_NEG_PAT.search(l3_text):
+            problems.append("L3_fresh.log indicates --fresh was skipped or disabled")
+        elif not re.search(r"--fresh\b|\bfresh\b", l3_text, re.I):
+            problems.append("L3 log shows no --fresh replay (acceptance requires --fresh)")
+
     rg_text = read(rg).strip()
-    if rg_text and not re.search(r"0\s+(matches|hits)|no matches|exit 1", rg_text, re.I):
+    if rg_text and not re.search(r"0\s+(matches|hits)|no matches|exit 1|\bclean\b", rg_text, re.I):
         if "exemption" not in rg_text.lower():
             problems.append("rg bypass scan not zero and no documented exemption")
     return problems
@@ -78,9 +117,10 @@ def main() -> int:
         if missing:
             print(f"[label-gate] DOWNGRADE to conjectural: missing {missing}.")
             return 1
+        cert = read(ev / "CERTIFICATE").strip()
         rerun = read(ev / "RERUN.txt").strip()
-        if not rerun:
-            print("[label-gate] DOWNGRADE to conjectural: RERUN.txt is empty.")
+        if not cert or not rerun:
+            print("[label-gate] DOWNGRADE to conjectural: CERTIFICATE or RERUN.txt is empty.")
             return 1
         print("[label-gate] GRANTED verified_by_computation.")
         return 0
@@ -90,8 +130,12 @@ def main() -> int:
         l4 = ev / "L4.log"
         if not l4.is_file():
             problems.append("missing L4.log (independent checker)")
-        elif "pass" not in read(l4).lower():
-            problems.append("L4.log shows no pass")
+        else:
+            l4_text = read(l4)
+            if ERROR_PAT.search(l4_text) or re.search(r"\b(?:fail(?:ed)?|reject(?:ed)?)\b", l4_text, re.I):
+                problems.append("L4.log shows failure/rejection")
+            elif not re.search(r"\bpass(?:ed)?\b|\bok\b", l4_text, re.I):
+                problems.append("L4.log shows no pass")
     if problems:
         fallback = "unverified" if label == "machine_checked" else "conjectural"
         print(f"[label-gate] DOWNGRADE to {fallback}:")

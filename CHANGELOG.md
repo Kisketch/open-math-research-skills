@@ -1,5 +1,20 @@
 # CHANGELOG — Frontier Math Suite
 
+## v3.3.0 (2026-11-30) — Hardened autonomy, deep-thinking gates & invariant fixes
+
+- NEW `scripts/pattern_triage.py`: parses `notes/breakthrough-patterns.md` (Patterns 1–12), ranks patterns by obstruction signals (with Pattern 10 cheap-clever priority and `--failed` exclusion), builds Explore+Falsification+CoVe scaffolds, and rejects shallow/paraphrased routes (`check-scaffold`).
+- NEW `scripts/adjudicate_gate.py`: mechanically enforces `full-auto-spec.md` §4.1/§4.4/§5 — isolated AD-1 vs AD-2 `dual-verdict` (fail-closed `CONSERVATIVE_DEFAULT` on missing AD-2, shared session, same-family when required, missing locators, or disagreement), append-only `escalation-queue.jsonl` (`queue-add`/`list`/`resolve`), and `novelty-check` rejection sampling against `deadends.md` and `conjectures/bold/`.
+- NEW `skills/math-subagent-relay/` (`SKILL.md` + `references/relay-topologies.md`) & `scripts/subagent_dispatch.py`: multi-subagent parallel relay skill (4 topologies: Diverge-Converge Explore+Falsify, Blueprint Lemma-DAG, Shadow Prove∥Verify∥Literature∥Draft, Stripped Dual-Blind Audit) with conflict-free `ready-batch`, context-stripped `packet` builder, and scope/label-safe `merge-check`.
+- `scripts/auto_research.py` hardened:
+  - Fixed empty-trace & partial-acceptance false-convergence bug (`converge` accepts `--acceptance A.json` and computes `never_started` accurately; empty traces never converge).
+  - Chronological `scope_stats`, same-cause failure streak detection (`stop_loss_triggered`), plateau detection boosting `bold-probe` candidates, duplicate `retry-skipped` suppression, and optional `--deadends`/`--quarantine` filtering.
+  - `run` now enforces `--budget` (90% behavior switch + cap breach -> exit 4), `--no-progress-limit` circuit breaker (exit 4), Windows/POSIX `shlex.split` hook commands, optional `--parallel` lane execution, structured JSON hook output, persistent `round_adjudication` records in `rounds.jsonl`, automatic `--handoff` generation, and `--escalate` queue append.
+- `scripts/proof_trace.py`: chronological state computation (later failures/re-opens supersede earlier `DONE-SUCCESS`) + new `invalidate` subcommand (by `--scope` or cascading `--assumption`) + `--format json` on `report`.
+- `scripts/label_gate.py`: fixed bypass letting custom non-`sorryAx` axioms pass `machine_checked`; now parses `depends on axioms: [...]` strictly against whitelist, checks `L1.log`/`L2_axioms.log`/`L3_fresh.log` for errors/non-empty content/`--fresh` negation tricks, and rejects empty `CERTIFICATE`.
+- `scripts/prefix_freeze.py`: switched from `read_text` to `read_bytes` for byte-exact SHA256 (catches CRLF/LF drift).
+- `notes/independent-thinking.md` & `notes/auto-research.md`: strengthened with Falsify-First pre-flight, Statement Hygiene safety valve, anti-anchoring stripping, and wiring to the new scripts.
+- NEW `tests/`: zero-dependency `unittest` suite (`python -I -m unittest discover -s tests -v`). All 9 `SKILL.md` versions bumped `3.2.0` → `3.3.0`.
+
 ## v3.2.0 (2026-11-30) — Auto-research learning loop
 
 - `scripts/auto_research.py`: new learn (fail counts + lessons → value deltas) /

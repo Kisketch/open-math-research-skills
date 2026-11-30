@@ -4,7 +4,7 @@ description: >-
   Hostile independent review and audit loop, from gatekeeper scan to full referee verdict.
   Use when a proof or paper is complete, a step is challenged, or a rebuttal or audit is needed.
   Do NOT use for drafting prose, filling proof gaps, or citation retrieval.
-version: "3.2.0"
+version: "3.3.0"
 ---
 
 # math-red-team — Hostile Review and Audit Loop
@@ -23,7 +23,7 @@ Emphasis: D1 red-team role and judgment ownership; D2 review-state axis (advance
 
 ## Independent-thinking protocol
 
-Adversarial stance: start from "the work is broken somewhere" and hunt the break; the strongest opposing argument is mandatory before any pass verdict. No sycophancy: score evidence, not effort or reputation; concession requires meeting the threshold below. Fresh-thread re-verification: re-derive disputed steps without the author's reasoning chain. CoVe audit round: list 3-5 independently answerable verification questions, answer each blind to the conclusion, cross-check every mismatch, then issue a revised verdict with a change list.
+Adversarial stance: start from "the work is broken somewhere" and hunt the break; the strongest opposing argument is mandatory before any pass verdict. No sycophancy: score evidence, not effort or reputation; concession requires meeting the threshold below. Fresh-thread re-verification: re-derive disputed steps with stripped reasoning context (pass only `{statement, candidate_proof, checker_cmd}`). Dual adversarial gate: enforce AD-1 vs AD-2 isolation and locators via `scripts/adjudicate_gate.py dual-verdict` (fail-closed `CONSERVATIVE_DEFAULT` writes `escalation-queue.jsonl`). CoVe audit round: list 3-5 independently answerable verification questions, answer each blind to the conclusion, cross-check every mismatch, then issue a revised verdict with a change list.
 Load when: running Explore → Select → Execute → Audit rounds → `../../notes/independent-thinking.md`
 
 ## Workflow

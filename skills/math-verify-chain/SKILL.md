@@ -4,7 +4,7 @@ description: >-
   Four-tier Lean verification chain from compilation to independent replay.
   Use when grading proof drafts, auditing AI-generated Lean proofs, or checking vacuous truth.
   Do NOT use for generating conjectures, choosing proof routes, or publishing unexplained proofs.
-version: "3.2.0"
+version: "3.3.0"
 ---
 
 # math-verify-chain — Verification Chain
@@ -44,7 +44,7 @@ Load when: running Explore → Select → Execute → Audit rounds → `../../no
    Load when: auditing grand claims or degenerate substitutions → references/fidelity-audit.md
 7. **Wrap-up as evidence plus explanation.** Every result ships machine evidence with human-readable explanation; unexplained verified proofs count as incomplete. Declare trust boundaries (.olean unvalidated, paranoid comparator, native-evaluation blind spots). Keep Generated/ and ManuallyProved/ apart; deactivate failures along reverse dependencies without calling them refuted; write labels back to the registry.
    Load when: wrapping up, grading, or writing back → references/cheat-hygiene.md
-8. **Proof-reasoning archive (close every tier run with a trace).** Open a trace per tier run (`scripts/proof_trace.py start --kind tier --scope <tier-or-run>`), log decisive steps (`step`) and every assumption with because/would-change-if, and close with `done` (outcome + evidence; one-line lesson on failure/partial) or `skip` (explicit reason). No tier result enters the ladder ledger without its trace. Before the write-back, run the coverage report (`proof_trace.py report --task T [--acceptance A.json]`): every covered scope states success/failure/partial with evidence, every untouched scope states not-started — no silent gaps.
+8. **Proof-reasoning archive (close every tier run with a trace).** Open a trace per tier run (`scripts/proof_trace.py start --kind tier --scope <tier-or-run>`), log decisive steps (`step`) and every assumption with because/would-change-if, and close with `done` (outcome + evidence; one-line lesson on failure/partial) or `skip` (explicit reason). If a verification check overturns an assumption or previously passing scope, run `proof_trace.py invalidate` to reopen dependent scopes. Enforce Tier-A writes through `scripts/label_gate.py`. Before write-back, run `proof_trace.py report --task T [--acceptance A.json]`.
    Load when: running auto-research rounds → `../../notes/auto-research.md` (protocol); trace I/O → `../../scripts/` via `scripts/README.md`
 
 ## Checkpoints

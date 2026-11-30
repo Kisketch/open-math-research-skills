@@ -23,69 +23,65 @@ what an ambiguous statement means, or for approval of any kind — including opt
 closers ("should I continue?", "want me to try X?"). The loop also never stalls waiting:
 a question-shaped situation is resolved by the assumption protocol, never by prompting.
 
-**Assumption protocol** (the only legal response to missing information):
-1. Decide the most reasonable assumption (precedent first, then lowest-cost reading).
+**Assumption protocol** (only for tactical execution parameters — NEVER for silently altering theorem statements, quantifiers, or hypotheses):
+1. Decide the most reasonable tactical assumption (precedent first, then lowest-cost reading).
 2. Record it immediately: `assumption: <what was assumed> / because: <reason> /
    would-change-if: <evidence that would overturn it>` in the trace step + round log.
-3. Proceed. If the assumption later breaks, the trace shows exactly what to unwind.
+3. Proceed. If the assumption is later overturned, run `proof_trace.py invalidate --task T --assumption <A> --reason <R>` to reopen every dependent scope cleanly.
 
-The only halts are machine stops (budget cap, invariant breach, no-progress breaker):
+The only halts are machine stops (budget cap / 90% switch, invariant breach, no-progress breaker):
 they produce a handoff summary + scheduled re-entry, never a question. In every other
 skill, any "ask when missing" fallback is replaced by this protocol during auto-research.
 
 ## 2. Auto-direction cycle (LEARN → GAPS → CANDIDATES → DECIDE → FANOUT → EXECUTE → ADJUDICATE → TRACE → CONVERGE)
 
 Each round runs exactly one cycle, inside one attempt-budget slice. One round may
-pursue up to K lanes in parallel (default 2); the loop driver (`run`) repeats the
-cycle until converge/park/budget fires:
+pursue up to K lanes in parallel (default 2; `--parallel` runs lane hooks concurrently);
+the loop driver (`run`) repeats the cycle until converge/park/budget/breaker fires:
 
 0. **LEARN.** Before building candidates, read what history teaches
-   (`auto_research.py learn --task T`): every scope's fail count, partial count,
-   and last lesson become a value delta (3+ same-scope failures deprioritize hard;
-   1–2 failures retry one notch lower with the lesson applied). Lessons are now
-   computed inputs, not prose decorations. The learned file feeds CANDIDATES.
-1. **GAPS.** Read open items from the trace archive (`proof_trace.py gaps --task T`):
-   failed scopes, partial scopes, explicitly not-started scopes, and acceptance items
-   with no success record. Gaps are data, not verdicts — each carries its lesson/reason.
-2. **CANDIDATES.** Build the direction list (`auto_research.py candidates --learned L.json`):
+   (`auto_research.py learn --task T`): every scope's fail count, same-cause failure streak,
+   and last lesson become a value delta (3+ failures or ≥2 same-cause failures trigger
+   stop-loss deprioritization; 1–2 failures retry lower with the lesson applied). Also
+   sets `plateau_detected` when stagnation is seen so `bold-probe` directions can surface.
+1. **GAPS.** Read open items from the trace archive (`proof_trace.py gaps --task T --acceptance A.json`):
+   failed scopes, partial scopes, unfinished/reopened scopes, skipped scopes, and acceptance
+   items never started. Gaps are data, not verdicts — each carries its lesson/reason.
+2. **CANDIDATES.** Build the direction list (`auto_research.py candidates --learned L.json [--deadends D.md] [--quarantine DIR]`):
    retries of failed scopes (learned-adjusted), attempts of skipped scopes, next
-   acceptance items, next verification tiers, plus agent-proposed probes (bold-probe
-   kind allowed, scored explicitly low unless precedent says otherwise). Every candidate
-   carries kind, target, expected value, cost estimate, dependency check, and rationale.
+   acceptance items, plus agent-proposed probes (`bold-probe` gets boosted during plateaus).
+   Run `adjudicate_gate.py novelty-check` (or pass `--deadends`/`--quarantine`) to filter
+   near-duplicate probes before spending attempt budget.
 3. **DECIDE.** The script disposes (`auto_research.py decide --fanout K`): it drops unmet
    dependencies and over-budget items, ranks by learned-value-then-cost, breaks ties by
    id, and writes the decision record with every elimination reason. The ranking is
-   binding unless a dual-verdict adjudication overrides it — itself recorded, never
-   silent. No viable candidate is a park-with-event signal (exit 3), never a question.
+   binding unless a dual-verdict adjudication overrides it (`adjudicate_gate.py dual-verdict`).
+   No viable candidate is a park-with-event signal (exit 3), never a question.
 4. **FANOUT.** Expand the top-K decision lanes (`auto_research.py fanout`): each lane
-   gets its own budget slice and mutable scope; lanes share the frozen prefix and the
-   trace file, nothing else.
-5. **EXECUTE.** Run one Explore → Select → Execute → Audit cycle per lane
-   (independent-thinking.md §1), inside each lane's slice. Evaluator-is-truth:
-   programmatic checkers override prose self-review; self-review only triages.
+   gets its own budget slice and mutable scope; lanes share the frozen prefix (`prefix_freeze.py`)
+   and trace file, nothing else.
+5. **EXECUTE.** Run one Explore (pre-flight `pattern_triage.py match/check-scaffold`) → Select
+   (hardest blocking lemma first) → Execute → Audit (CoVe) cycle per lane (`independent-thinking.md` §1),
+   inside each lane's slice. Evaluator-is-truth: programmatic checkers override prose self-review.
 6. **ADJUDICATE.** Score every lane by evidence (`auto_research.py adjudicate`):
    success+evidence = WIN, partial+evidence = CONTINUE, failure = LOSE, missing = DISCARD.
-   First WIN wins; else first CONTINUE continues; else abandon all with lessons. The
-   losers' lessons feed next round's LEARN — losing lanes are data, not waste.
+   For consequential T1–T7 / domain switches, enforce `adjudicate_gate.py dual-verdict`
+   (AD-1 vs AD-2 isolation + locators; fail-closed conservative default writes to `escalation-queue.jsonl`).
+   Losers' lessons feed next round's LEARN; every round's adjudication lands in `rounds.jsonl`.
 7. **TRACE.** Close every opened trace with outcome + evidence (failures carry the
-   one-line lesson); mark considered-but-skipped scopes explicitly; log the decision
-   to the round log (`auto_research.py log-decision`). Then re-decide — never drift
-   into a new direction on momentum.
-8. **CONVERGE.** Ask the referee (`auto_research.py converge --window K`): no open gaps
-   with a success on record → contract progress, move on; zero traces at all → park
-   with lesson; otherwise keep going with the progress hash. Convergence is recomputable
-   from the archive, never a feeling.
+   one-line lesson); mark considered-but-skipped scopes explicitly; invalidated assumptions
+   reopen dependent scopes via `proof_trace.py invalidate`; log decisions and round adjudications
+   to `--round-log`.
+8. **CONVERGE.** Ask the referee (`auto_research.py converge --task T --acceptance A.json --window K`):
+   requires all acceptance items `DONE-SUCCESS` (zero `never_started`, zero `open_gaps`,
+   positive `successes`); empty traces never falsely converge. Also tracks `progress_hash`
+   across executed rounds (`--no-progress-limit N`, `--budget LEDGER.json` 90% switch / cap breach -> exit 4 + handoff).
 
 Deterministic tiebreak order (no stalls, ever): higher learned value → lower cost →
 lexicographically smaller id. A tie is not a reason to ask; it is a reason to take
 the cheaper one and record why.
 
-**One-command driver.** `auto_research.py run --task T --acceptance A.json
-[--rounds N] [--lanes K] [--window K] [--execute CMD]` runs the whole cycle:
-learn → gaps → candidates → decide → fanout → execute-hook per lane → adjudicate →
-log → converge, repeating until converge/park/rounds-exhausted. The `--execute` hook
-receives a JSON plan file and must exit 0 on attempt success; without it, `run` does
-decide-only rounds (dry planning). Every round is replayable from traces + decision log.
+**One-command driver.** `auto_research.py run --task T --acceptance A.json [--rounds N] [--lanes K] [--window K] [--budget L.json] [--no-progress-limit 3] [--handoff HANDOFF.md] [--escalate Q.jsonl] [--deadends deadends.md] [--quarantine conjectures/bold] [--parallel] [--execute CMD]` runs the whole cycle: learn → gaps → candidates → decide → fanout → (parallel) execute-hook per lane → adjudicate → log → budget/breaker check → converge, repeating until converge (0), park (3), or budget/no-progress stop (4) with automatic handoff generation. The `--execute` hook receives a JSON plan file (`{task, round, lane, candidate, trace, round_log, result_file}`) and may return structured JSON (`{status, evidence, lesson, tokens, cost}`) via `result_file` or stdout last line; without `--execute`, `run` does a decide-only dry round. Every round is replayable from traces + `rounds.jsonl`.
 
 ## 3. Auto-reasoning discipline (per direction, automatic)
 
@@ -132,9 +128,14 @@ replays: what was tried, what was skipped, what worked, and why this direction w
 
 | Consumer | Uses |
 |---|---|
-| math-autopilot step 3 | Full cycle via `run` driver (or learn → gaps → candidates → decide → fanout → execute → adjudicate → trace → log-decision → converge when driving manually) |
-| math-idea-forge step 9 | Trace discipline per Lakatos round/checker run; gaps feed next direction |
-| math-verify-chain step 8 | Trace per tier run; coverage report before write-back |
-| math-research-desk step 5 | End-of-session: attach coverage report; frontier deltas cite traced successes |
-| scripts/proof_trace.py | Archive I/O: start / step / done / skip / report / gaps |
+| math-autopilot step 3/5/7 | Full cycle via `run` driver (`--budget`, `--no-progress-limit`, `--handoff`, `--escalate`, `--parallel`); dual-verdict & novelty gating |
+| math-idea-forge step 1/2/9 | `pattern_triage.py` (`match` / `scaffold` / `check-scaffold`); `novelty-check`; `proof_trace.py` (`start` / `step` / `done` / `invalidate`) |
+| math-red-team step 3/7 | `adjudicate_gate.py dual-verdict` for isolated AD-1/AD-2 adjudication + append-only `escalation-queue.jsonl` |
+| math-verify-chain step 8 | Trace per tier run; `invalidate` on overturned assumptions; coverage report before write-back |
+| math-research-desk step 5 | End-of-session: attach `proof_trace.py report` + open `adjudicate_gate.py queue-list --open` |
+| math-subagent-relay | Parallel DAG wave dispatch (`subagent_dispatch.py ready-batch` / `packet` / `merge-check`) + Shadow Prove∥Verify∥Lit∥Draft |
+| scripts/proof_trace.py | Archive I/O: start / step / done / skip / invalidate / report / gaps |
 | scripts/auto_research.py | learn / candidates / decide / fanout / adjudicate / converge / run / log-decision |
+| scripts/pattern_triage.py | Mechanical Breakthrough-Pattern 1–12 matching (`match`) + Explore/Audit scaffold gate (`scaffold` / `check-scaffold`) |
+| scripts/adjudicate_gate.py | Fail-closed dual-verdict (`dual-verdict`), `escalation-queue.jsonl` (`queue-add/list/resolve`), deadend dedup (`novelty-check`) |
+| scripts/subagent_dispatch.py | Conflict-free parallel DAG `ready-batch`, context-stripped `packet`, scope/anti-self-label `merge-check` |

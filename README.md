@@ -1,11 +1,11 @@
-# Frontier Math Suite v3.2 — Open-Problem Mathematics Research Skills
+# Frontier Math Suite v3.3 — Open-Problem Mathematics Research Skills
 
 Deploy-ready English skill suite for the full workflow of open-problem mathematics research:
 topic intake → literature seminar → breakthrough forging → rigorous verification →
 adversarial review → evidence-bound writing, with a research desk for project state
 and an autonomous duty engine for unattended periods.
 
-Every skill reasons as an **independent researcher** (Explore → Select → Execute → Audit),
+Every skill reasons as an **independent researcher** (Falsify First → Explore → Select → Execute → Audit),
 anchored by `notes/independent-thinking.md`. Every conclusion exits through the single
 acceptance gate: the Lean four-tier verification chain (math-verify-chain).
 
@@ -15,8 +15,9 @@ acceptance gate: the Lean four-tier verification chain (math-verify-chain).
 frontier-math-suite/
 ├── README.md / CHANGELOG.md
 ├── notes/      shared-discipline.md · independent-thinking.md · auto-research.md · full-auto-spec.md · breakthrough-patterns.md
-├── skills/     8 × math-*/  (SKILL.md + references/)
-└── scripts/    claim_gate.py · event_append.py · budget_enforcer.py · label_gate.py · frontier.py · prefix_freeze.py · proof_trace.py · auto_research.py
+├── skills/     9 × math-*/  (SKILL.md + references/)
+├── scripts/    11 guard & autonomy scripts (stdlib-only, python -I safe)
+└── tests/      unit & end-to-end verification suite
 ```
 
 **Do not rearrange, rename, or flatten.** Cross-skill links (`../../notes/...`,
@@ -35,16 +36,17 @@ part of this directory — add them side-by-side only if you want them.
 | Have Lean output that needs grading | math-verify-chain |
 | Have a draft that needs hostile review | math-red-team |
 | Verified results ready to become a paper | math-paper-craft |
+| Accelerating a paper's proof/verify/writing pipeline via parallel subagents | math-subagent-relay |
 | Starting/owning a project, resuming across sessions | math-research-desk |
 | Leaving the machine unattended with a pending board | math-autopilot |
 
 New projects start at **math-research-desk** (sole owner of the project skeleton);
 problem selection goes through **math-intake**; then the relay runs
-seminar → forge → verify → craft → red-team. Gaps and dead ends always write back
+seminar → forge → verify → craft → red-team (or concurrently via **math-subagent-relay**). Gaps and dead ends always write back
 to the registry. For unattended periods, enter through **math-autopilot** — it consumes
 board entries only, never creates tasks.
 
-## 3. The 8 skills
+## 3. The 9 skills
 
 | Skill | Duty in one line |
 |---|---|
@@ -56,22 +58,20 @@ board entries only, never creates tasks.
 | math-paper-craft | Evidence-bound writing: ledger first, exactly-one-anchor per claim, programmatic BibTeX, LaTeX |
 | math-research-desk | Project layer: skeleton, task board, append-only event log, session protocol, handoff |
 | math-autopilot | Unattended duty: claim → attempt → adjudicated write-back → next; invariants + self-adjudication |
+| math-subagent-relay | Parallel paper accelerator: DAG wave scheduling, stripped worker briefs, shadow prove/verify/lit/write & gated merges |
 
 ## 4. How thinking works here (read once)
 
 Each SKILL.md carries an **Independent-thinking protocol** hook loading
-`notes/independent-thinking.md`: **Explore → Select → Execute → Audit**.
+`notes/independent-thinking.md`: **Falsify First & Step Back → Explore → Select → Execute → Audit**.
 
-- **Explore:** 3 routes incl. 1 unconventional (idea / obstacle / failure mode each). No final answer.
-- **Select:** one mainline; every rejection carries a concrete written reason.
-- **Execute:** advance; re-check each step's premises before moving on.
-- **Audit (CoVe):** 3–5 independently answerable check questions → answer blind → cross-check mismatches → revised conclusion + change list.
+- **Falsify First & Step Back:** name the structural obstacle, run degenerate/counterexample checks (`n=0,1,2`, vacuity), and query `pattern_triage.py match` (cheap-clever Pattern 10 first).
+- **Explore:** 3 orthogonal routes from distinct patterns incl. 1 unconventional/bold route (with blocking lemma & falsification test; validated by `pattern_triage.py check-scaffold`). No final answer.
+- **Select:** one mainline tackling the hardest blocking lemma first; every rejection carries a concrete reason.
+- **Execute:** advance step by step; re-check premises; statement/quantifier safety valve forbids silent weakening.
+- **Audit (CoVe + Blind Gate):** 3–5 independently answerable check questions → answer blind → cross-check mismatches → isolated dual-verdict gate (`adjudicate_gate.py dual-verdict`).
 
-Plus: obstacle-first opening ("the key obstacle is …"), no sycophancy (challenge, don't
-flatter), fresh-context re-derivation for disputed steps, direction-wrong → discard and
-redo (never patch), external verifier beats prose self-review. History of these mechanics:
-the original vendor-neutral mechanism notes (`llm-deep-drive`) are superseded by
-`notes/independent-thinking.md` in this suite.
+Plus: no sycophancy (challenge, don't flatter), anti-anchoring context stripping, novelty rejection sampling against deadends (`adjudicate_gate.py novelty-check`), direction-wrong → discard and redo (never patch), external verifier beats prose self-review. History of these mechanics: the original vendor-neutral mechanism notes (`llm-deep-drive`) are superseded by `notes/independent-thinking.md` in this suite.
 
 ## 5. Trust labels (D2 — the only vocabulary for "done")
 
@@ -90,15 +90,19 @@ state only, never the conclusion tier. Minimum citable standard: L2.
 | `claim_gate.py` | Atomic claim/release on the task board (mutual exclusion, no race window) |
 | `event_append.py` | Sole legal `events.jsonl` writer: nine-enum validation, synonym rejection, D9 lesson on abandon |
 | `budget_enforcer.py` | Four-cap ledger (rounds/tokens/seconds/cost): exit 3 = 90% switch, exit 4 = hard stop |
-| `label_gate.py` | Tier-A label interception: grants `machine_checked`/`externally_verified`/`verified_by_computation` only on ladder evidence, else downgrades |
+| `label_gate.py` | Tier-A label interception: strict L1–L4 & axiom whitelist verification, rejects custom axioms & build errors |
 | `frontier.py` | Numeric frontier from the board; duplicate-id contradiction check; `--out` writes atomically |
-| `prefix_freeze.py` | Prefix-freeze sentinel for shared thinking prompts: `freeze` records SHA256, `check` detects drift |
-| `proof_trace.py` | Proof-reasoning archive: start/step/done/skip per scope; report coverage; gaps feed auto-direction |
-| `auto_research.py` | No-ask auto-direction: candidates → decide (exit 3 = park, never a question) → log-decision |
+| `prefix_freeze.py` | Byte-exact SHA256 prefix-freeze sentinel (`read_bytes`); detects CRLF/LF drift |
+| `proof_trace.py` | Chronological proof-reasoning archive (`start/step/done/skip/invalidate/report/gaps`) with assumption cascade reopen |
+| `pattern_triage.py` | Mechanical Breakthrough-Pattern 1–12 matching & Explore/Audit scaffold orthogonality check |
+| `adjudicate_gate.py` | Isolated AD-1/AD-2 fail-closed dual-verdict gate, append-only `escalation-queue.jsonl`, deadend novelty gate |
+| `subagent_dispatch.py` | Conflict-free parallel DAG wave selection, stripped worker packets, scope/label-safe `merge-check` |
+| `auto_research.py` | Autonomous loop (`learn → candidates → decide → fanout → run`) with `--budget` 90% switch, no-progress breaker, parallel lanes & handoff |
 
 Guard readiness is a hard prerequisite for math-autopilot: missing/unverified guards →
 refuse duty, never self-build guards. Run everything with `python -I` (isolated, no
-workspace shadowing). See `scripts/README.md` for exact commands and exit codes.
+workspace shadowing), and verify with `python -I -m unittest discover -s tests -v`.
+See `scripts/README.md` for exact commands and exit codes.
 
 ## 7. Version history
 

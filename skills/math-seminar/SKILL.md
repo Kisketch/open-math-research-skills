@@ -4,7 +4,7 @@ description: >-
   Literature seminar for reproducible search, fidelity reading, and Bourbaki restatement.
   Use when checking prior art, digesting papers, or verifying citations.
   Do NOT use for topic scoring, proofs, paper drafting, or acceptance grading.
-version: "3.2.0"
+version: "3.3.0"
 ---
 # math-seminar — Literature Seminar (Search, Digestion, Restatement, Criticism)
 
