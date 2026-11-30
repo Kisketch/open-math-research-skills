@@ -480,6 +480,15 @@ class TestOtherGates(Base):
         self.assertEqual(run_script("adjudicate_gate.py", base + ["--producer-session", "a"]).returncode, 3)
         self.assertEqual(run_script("adjudicate_gate.py", base + ["--producer-session", "p"]).returncode, 0)
 
+    def test_inline_json_is_never_probed_as_a_path(self):
+        # Some file systems raise an error when JSON text is checked as a path. A name that is
+        # too long raises one everywhere, so this reproduces the problem on any disk.
+        def ad(sid):
+            return json.dumps({"verdict": "AGREE", "session_id": sid, "locators": ["a:1"], "note": "x" * 5000})
+        r = run_script("adjudicate_gate.py", ["dual-verdict", "--subject", "S", "--trigger", "T2", "--ad1", ad("a"),
+                                              "--ad2", " " + ad("b"), "--producer-session", "p"])
+        self.assertEqual(r.returncode, 0, r.stdout)
+
     def scaffold(self, consistent, outcome="no_counterexample_in_range"):
         routes = [{"route_id": f"R{i}", "pattern_id": f"Pattern {i}", "unconventional": i == 3,
                    "core_idea": idea, "blocking_lemma": "a concrete lemma", "failure_mode": "a concrete failure",

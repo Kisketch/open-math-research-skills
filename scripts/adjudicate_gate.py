@@ -62,9 +62,10 @@ def parse_kv(args: list[str]) -> dict:
 
 
 def load_json_arg(arg: str, label: str) -> tuple[dict | None, str]:
-    p = Path(arg)
     try:
-        raw = p.read_text(encoding="utf-8") if p.is_file() else arg
+        # Inline JSON must not be probed as a path: some file systems raise an error for it.
+        inline = arg.lstrip().startswith("{")
+        raw = arg if inline else Path(arg).read_text(encoding="utf-8")
         obj = json.loads(raw)
         if not isinstance(obj, dict):
             return None, f"{label}: JSON must be an object"

@@ -19,7 +19,8 @@
   are no longer sorted as text.
 - `adjudicate_gate.py dual-verdict` without `--producer-session` falls back to CONSERVATIVE_DEFAULT.
   `novelty-check` compares route columns, splits Chinese text into bigrams and refuses missing paths;
-  `auto_research.py` uses the same comparison. It can still miss reworded routes.
+  `auto_research.py` uses the same comparison. It can still miss reworded routes. Inline JSON is no longer
+  checked as a file path, which wrongly rejected it on some file systems (such as sshfs).
 - `claim_gate.py` holds a cross-process file lock from read to write. Previously, two processes could both
   claim the same entry, or overwrite each other's claims.
 - `budget_enforcer.py` refuses unknown actions and options, negative, NaN or infinite amounts, and `init` on
