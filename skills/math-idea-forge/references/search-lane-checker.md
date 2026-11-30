@@ -1,0 +1,97 @@
+# search lane: exact-checker search detailed rules
+
+> Load when: a task enters the search lane. Carries SKILL.md steps 6/7; for record/extremal-type targets, check §1.1's classic record benchmark list first.
+> Sources: OpenEvolve (the two-phase recipe, cascade evaluation, prior-leakage prevention, reproduction discipline), PySR (the full symbolic-regression parameter table), uber-polya (solve/verify separation, the complexity ladder), scientific-agent-skills (sympy semantic fidelity), the Ramanujan Machine (the numerical-evidence protocol), Tao's Erdős #1026 practice (PSLQ + rearrangement to find patterns), equational_theories (the certificate-translation pipeline), the user's current playbook (finite certificate + kernel verification, transcribed via design blueprint §3.3).
+
+## 1. Checker eligibility (before any search, fixed)
+
+1. **Only subproblems with a programmatic exact checker are admitted**, in four classes: finite-certificate search / extremal construction / programmatically decidable counterexample search / constant optimization.
+2. Criterion: can you write an exact checker that assigns validity + a score to candidate outputs? If not → **stop and return to the prove lane's** conceptual loop; never force evolutionary/regression search.
+3. Three examples of the user's paradigm (the "finite certificate + kernel verification" playbook, transcribed from blueprint/v1):
+   - **γ continued-fraction certificates**: search for continued-fraction-type finite certificates for γ-related identities;
+   - **Inscribed square finite cases**: finite-case enumeration of the geometric construction + exact adjudication;
+   - **e+π residue certificates**: high-precision numerics → PSLQ integer relations → exact identities → Lean final review.
+4. When receiving the task brief, confirm **hypothesis-bound** (fixed hypotheses / target metric / stopping conditions / deliverable definition); metric stagnation during a run **must not lead to quietly changing the hypotheses** — otherwise the returned score is no longer evidence about that node.
+
+### 1.1 Classic record benchmark list (record/extremal-type target discipline, before any evolutionary search)
+
+> ⚠️ Pattern-number note (added in the v2.3 revision): the pattern number in this section is a **v2.1-era number** ("Pattern 11: generate-evaluate-evolve program search" is Pattern 9 "generate–evaluate–evolve + data feedback" in the current library); the current library (the 564-line notes/breakthrough-patterns.md) locates patterns **by pattern name**, not by number; for old→new mapping examples see README §3.3 numbering notes.
+
+> Source: `notes/breakthrough-patterns.md` Pattern 11 (generate-evaluate-evolve program search) + design blueprint §9.3 injection #7. Cases (author + year): Strassen 1969 (4×4 complex matrix multiplication in 49 scalar multiplications, unbroken for 56 years); Romera-Paredes et al. (DeepMind) 2023 FunSearch (cap set n=8 record 496→512); Novikov et al. (DeepMind) 2025 AlphaEvolve (4×4 multiplication 49→48, the 11-dimensional kissing number lower bound 592→593); Dumas et al. 2025 (independently gave a pure-rational-coefficient 48-multiplication algorithm — independent-reconstruction verification, not a recomputation of AlphaEvolve's original program, arXiv:2506.13242).
+
+1. **Maintain the suite-level record benchmark list** (records measured in the case collection, kept as standing benchmarks): Strassen 4×4 multiplication in 49 scalar multiplications (AlphaEvolve 2025 has pushed it to 48; the list must be rolling-revised as records update), the 11-dimensional kissing number 593, cap set n=8 512, and so on; register each entry with "current record value + record source + machine-executable scoring program".
+2. **Routinely attack small-size extremal/record-type targets with the "propose + verify" evolutionary loop** (Pattern 11: the LLM proposes mutations + a programmatic evaluator filters + winners flow back; the scoring program passes unit tests and manual spot checks before entering search — machine-executable fitness filters hallucinations by construction).
+3. **When a record is hit, third-party independent re-verification is mandatory and the construction code must be published**: precedent — Dumas et al. independently gave a pure-rational-coefficient 48-multiplication algorithm (independent-reconstruction verification, arXiv:2506.13242; an independent reconstruction, not a certificate/formal recomputation); certificate-recomputation precedent — the Boolean Pythagorean triples' roughly 200TB DRAT certificate was independently checked in Coq by Cruz-Filipe; evaluator unit tests + randomly sampled manual review + third-party reproduction — all three are indispensable.
+4. **Conclusion labels must distinguish "record improvement / lower-bound improvement / problem solved"**: the cap set n=8 record 496→512 is a record improvement, not a solution of the cap set conjecture; label rules link to D2 and math-paper-craft's four-way claim table.
+
+## 2. evaluator and solver engineering
+
+1. The evaluator outputs **validity + target value + combined_score**, unified as maximization.
+2. Mark the mutable region of the program under search with `# EVOLVE-BLOCK-START` / `# EVOLVE-BLOCK-END`; code outside the blocks is not mutable.
+3. The solver is a self-contained Python script; Instance/Solution dataclasses; **solve() and verify() are strictly separated, and verify() is independent of the solving method** ("not just trusting the solver").
+4. Cover edge cases like n=0/1, disconnected, infeasible; deterministic output or fixed seeds.
+
+## 3. The complexity strategy ladder (pick the right tool first)
+
+| Scale | Strategy |
+|---|---|
+| P | Exact algorithms |
+| NP-hard with n≤20–25 | Exact backtracking / bitmask DP |
+| n≤1000 | ILP/SAT (PuLP / OR-Tools / Z3) |
+| n>1000 | Approximation with proven ratio |
+
+Principle sentence: "**Never brute-force what has a polynomial algorithm. Never approximate what can be solved exactly.**"
+
+## 4. OpenEvolve evolutionary search (extremal construction / counterexample search / constant optimization)
+
+1. Launch trio: `openevolve-run.py initial_program.py evaluator.py --config config.yaml`.
+2. **The two-phase recipe**: Phase1 exploration (pop 60 / islands 4 / exploitation_ratio 0.7) runs about 100 generations to plateau; Phase2 lowers exploitation_ratio to 0.6, increases pop/islands, **rewrites the system prompt to steer a change of approach**, then resumes — **breakthroughs come from algorithmic leaps, not parameter tuning** (the circle-packing case: handcrafted geometric construction → scipy SLSQP constrained optimization).
+3. **Cascade evaluation saves compute**: cascade_evaluation + evaluate_stage1 cheap screening (fast constraint-violation checks) + cascade_thresholds=[0.5] gating the subsequent expensive checks.
+4. **The artifact error-feedback channel**: evaluator errors and constraint-violation information are injected into the next generation's prompt as a side channel for error correction.
+5. **Prior-leakage prevention (fixed)**: the known target constant goes only into TARGET_VALUE to compute evolutionary pressure and target_ratio, **never into the system prompt**; to reproduce a prior-free run, override with an environment variable (e.g. `CIRCLE_PACKING_TARGET_VALUE=3.0`) and manually delete the sentences in config that mention the known value.
+6. **Reproduction discipline**: set seeds for all components (default 42); the evolved best program must be deterministic — unseeded np.random fallbacks are banned; pair with regression tests + **a one-line independent verification command** (directly import the evaluator and run best_program.py to check the numbers). Without these three, the artifact must not enter a paper.
+7. Know the alternatives: ShinkaEvolve (Sakana, more sample-efficient); funsearch (DeepMind's original) stopped updating after 2024 — reference only. Production uses OpenEvolve.
+
+## 5. PySR symbolic regression (numerics → closed-form conjectures)
+
+1. Standard workflow (follow the order): subsample 1000–5000 rows → give only a domain-sensible **minimal operator set** (polynomials use only `"+","-","*"`, drop `"/"` and `"^"`) → run the default parameters for a few minutes as a sanity check → finally large niterations + `timeout_in_seconds / max_evals / early_stop_condition` to bound the budget → **inspect the entire Pareto front and give 2–3 candidates by score (loss drop / complexity), not a single solution**.
+2. Prior injection: for known candidate forms use `guesses=["x0 + 0.5 * x1", ...]` (Julia syntax, set in the constructor not .fit(), maxsize slightly above the largest seed; **seeds violating constraints silently disappear**); for known hard structure use `TemplateExpressionSpec` (e.g. sin(f(x1,x2))+g(x3)).
+3. Constraints over loss penalties: `constraints={"pow":(9,1)}`, `nested_constraints` bans sin/cos nesting, `complexity_of_operators / complexity_of_constants` raises the cost of unwanted operators, maxsize 5 above the target complexity, `warmup_maxsize_by` guards against early complexity traps, parsimony ≈ expected minimal loss/5–10.
+4. Dimensional constraints as conjecture filters: `X_units / y_units` (DynamicQuantities notation) + `dimensional_constraint_penalty` (default 1000); `dimensionless_constants_only=True` bans dimensionful free constants.
+5. **precision=64 is mandatory** (the default Float32 ruins constant identification).
+6. The PDE right-hand-side discovery recipe: regress u_t against the features `[u, u_x, u_xx, ...]`; use spectral differentiation on periodic grids; for noisy data use Savitzky-Golay (`savgol_filter(U,21,3,deriv=1,delta=dx)`); `complexity_of_variables=[1,2,3,...]` biases toward low-order terms; finally validate by forward simulation with held-out initial values.
+
+## 6. The constant exact-identification closed loop (float → exact → proof handoff)
+
+1. Pipeline: PySR fit → `sympy()` / `latex()` export → **Rationalize / PSLQ exact verification** (continuous optimization does not guarantee integers; when integer coefficients are needed, raise complexity_of_constants or use a rounding custom operator) → OEIS lookup of integer sequences; known constants (π, G, etc.) are fed in as exact feature columns.
+2. The residue/continued-fraction certificate class: high-precision numerics → PSLQ to find integer relations → a human/LLM rearranges numerator and denominator to find patterns (Tao's Erdős #1026 practice) → conjecture the exact identity → prove in the prove lane → math-verify-chain final review.
+3. The certificate-translation pipeline (equational_theories): a dedicated solver produces evidence → deterministic translation → ITP (Lean) final review; **certificate files must ship with their own verification entry point**.
+
+## 7. Symbolic-computation discipline (SymPy/SageMath)
+
+1. Declare well-grounded assumptions (positive / real / integer) when creating symbols.
+2. After solving out a candidate solution, **you must substitute it back into the original expression and verify on its domain**.
+3. A returned `ConditionSet` means "unsolved solving conditions", not "no solution"; a numeric `nsolve` result is only a local root found from some starting point, not a complete root set; `==` compares only symbolic structure and **does not constitute a proof of identity**.
+4. LMFDB / OEIS databases first: use the databases to exclude known cases before talking about "new"; write all worked examples, counterexamples, and pattern observations into reproducible scripts and archive them.
+
+## 8. The numerical-evidence protocol (the Ramanujan Machine pattern)
+
+1. **The conjecture generator and rigorous numerical verification are separated**: each generated conjecture carries a numerical-verification record with the **three elements — precision, interval, counterexample-search range**; status=conjecture; unverified candidates do not enter the formal problem bank.
+2. Computation trace-keeping: `RUN.yaml` (script path / seed / environment / elapsed time / output hash); events written to `events.jsonl` (type=computed, a D3 fixed enum).
+
+### 8.1 Computational-tool quick reference: SymPy · PSLQ · OEIS · interval arithmetic → Lean certificate operation chain (v2.3 increment)
+
+> Sources: the v2.3 tool-operation research (2026-11-29) — SymPy 1.14.0 / mpmath 1.3.0 / python-flint 0.9.0 measured locally item by item (launched with `py -I`); the SymPy polys/ntheory/diophantine official references; mpmath identification.html read in full (the 50-digit precision red line), contexts.html (iv interval rounding guarantees); the OEIS API measured locally with curl. For the environment self-check recipe (`lean --version` / leanchecker / `py -I` importing sympy·flint / `which sage`) see math-research-desk references/session-protocol.md §4.1. Relationship between this section and the §8 protocol: §8 sets the evidence discipline; this section gives copy-and-run commands.
+
+1. **SymPy symbolic solving and polynomial rings (for fast conjecture checks in the prove lane)**: `from sympy import solve, nonlinsolve, dsolve, Function; f=Function('f'); dsolve(f(x).diff(x)-f(x), f(x))` → `Eq(f(x), C1*exp(x))`; `nonlinsolve([x**2+y**2-4, x-y], [x,y])` → `{(-√2,-√2),(√2,√2)}`. Polynomial rings: `from sympy import Poly, GF, groebner, resultant, gcd, minimal_polynomial, sqrt; from sympy.polys.domains import QQ, ZZ` (**QQ/ZZ are not top-level exports; a top-level import raises NameError — measured pitfall**). `Poly(x**2+1, x, domain=GF(5)).factor_list()` → `(1,[(x+2),(x-2)])`; `minimal_polynomial(sqrt(2)+sqrt(3), t)` → `t**4-10*t**2+1`; `groebner([x**2*y-1, x*y**2-x], x, y, order='lex')` → `[x**2-y, y**2-1]`; `resultant(x**2-2, x**3-2, x)` → `-4`. Usage: after a conjecture appears, run this fast-check script set before deciding to invest proof effort; the exact outputs of minimal_polynomial/groebner can feed directly into Lean statements as substitution test data.
+2. **SymPy number-theory function quick reference (primes/congruences/Diophantine)**: `factorint(2**67-1)` → `{193707721:1, 761838257287:1}` (auto-reproduces Cole's famous moment); `divisor_sigma(360)=1170`, `totient(360)=96`, `mobius(30)=-1`, `mod_inverse(3,11)=4`, `n_order(2,13)=12`, `primitive_root(19)=2`, `sqrt_mod(3,13)=4`, `discrete_log(13,8,2)=3`, `legendre_symbol(5,13)=-1`; `diophantine(x**2-y**2-2024)` returns all integer solutions. Usage: before an attack plan, run the factorint/diophantine grid first to turn "what can be computed" into known background (links to math-intake attack plans).
+3. **The PSLQ constant-identification trio (precision discipline fixed)**: ① `mp.mp.dps=60; mp.pslq([mp.atan(mp.mpf(1)/5), mp.atan(mp.mpf(1)/239), mp.pi], tol=mp.mpf(10)**-40, maxcoeff=10**8)` → `[-16, 4, 1]` (checked against Machin's formula ✓; signature `pslq(x, tol=None, maxcoeff=1000, maxsteps=100, verbose=False)`; **mpmath 1.3 lazy-loads it: `dir(mp)` does not list pslq but `mp.pslq` works directly** — foolproofing note); ② `mp.identify(mp.mpf('0.3678794411714423'), constants=['e'])` → `'1/e'`; `mp.findpoly(sqrt2+sqrt3, 4)` → the minimal polynomial [1,0,-10,0,1]; ③ `nsimplify(0.36787944117144233, [E])` → `exp(-1)`, `nsimplify(1.618033988749895, [GoldenRatio])` → `GoldenRatio`. **The precision red line (explicit in the official docs): identify/findpoly need 50+ digits; low precision gives wrong relations (the docs have a 15-digit failure example); nsimplify requires evalf ≥30 digits; pslq wants redundant inputs removed first**. PSLQ is only a heuristic conjecture; its output must go through the exact rearrangement/proof channel (links to §6's constant closed loop).
+4. **The OEIS retrieval recipe (fast novelty sweep and sequence identification)**: sequence search `curl -s "https://oeis.org/search?q=1,2,5,14,42&fmt=json"` → returns a **JSON array** (not an object), each item carrying `number`/`id`/`name`/`data`/`formula`; for a known A-number use `?q=id:A000108&fmt=json`; the full b-file table `curl -s "https://oeis.org/A000108/b000108.txt"` (comment header + the two columns (n, a(n))); API-free web comparison `https://oeis.org/A000108/internal`. OEIS rate-limits requests — add intervals to bulk scans and prefer caching. Usage: **`id:A` first, then fuzzy sequence queries; on a hit, record the Source ID** (databases first to exclude known cases, same origin as §7 item 4).
+5. **Interval arithmetic and verifiable bounds (the concrete commands for "interval", one of the three numerical-evidence elements)**: the mpmath.iv route (`from mpmath import iv; iv.dps=40`): `iv.sin(iv.mpf(1))` → an interval of lower and upper bounds; **`iv.pi` is a constant, not a function** (measured TypeError); create intervals from string literals (Python float 0.1 is not equal to the literal value, per the official docs); the rounding guarantee is f(v) ⊆ f̂(v), but the docs self-describe as experimental and the bounds may be pessimistic. **Exact endpoint export (measured)**: the endpoints hide in `x.a.a._mpi_[0]` (the lower bound of the lower endpoint) and `x.b.b._mpi_[1]` (the upper bound of the upper endpoint); the `(sign,man,exp,bc)` tuple → `Fraction(man,1)*Fraction(2)**exp` (signed) gives the **exact dyadic fraction** (the sin(1) lower bound = 73302461031865363088600339500814930031241/2^126, denominator a pure power of 2). The python-flint 0.9 route: `arb(1).sin()` → `[0.841470984807897 +/- 6.08e-16]`, with `mid()/rad()/lower()/upper()/overlaps()` available, **but 0.9 has no exact-endpoint export API (measured via dir probing + AttributeError)** — use arb only for quick scouting; for certificates go through mpmath.iv. Interface with math-verify-chain's ingestion standard: **interval endpoints must be exact rationals** (see lean-grading.md's checker-quickref section, numerical-evidence row).
+6. **Numeric/symbolic results → Lean-verifiable certificate operation chain (grounded version)**: the Python side (mpmath.iv at 40 digits) computes the interval → the `_mpi_` tuple → Fraction exact endpoints (item 5) → on the Lean side turn lo<hi into a **Nat cross-multiplication literal comparison** `theorem loLtHi : (73302461031865363088600339500814930031241 : Nat) < 2 * 36651230515932681544300169750407465015621 := by decide` (measured zero axioms; `#print axioms` → does not depend on any axioms). **Deciding Rat big numbers directly is banned** (`reduction got stuck`, measured; recipe and guard samples in math-verify-chain references/fidelity-audit.md and lean-grading.md L1). SageMath is not installed locally (measured: `which sage` returns nothing) — Sage's algdep()/oeis()-type workflows are always rerouted to the measured SymPy + mpmath + python-flint route; for the four-check environment recipe see math-research-desk references/session-protocol.md §4.1.
+
+## 9. Output contract
+
+`certsearch/` fixed outputs (machine-consumed by neighboring skills): `checker.py` + `initial_program.py` + `config.yaml` (the reproducible trio), `best_program.py` + regression tests + a one-line independent verification command, `NUMERICAL_EVIDENCE.md` (the three elements per conjecture), `RUN.yaml`, certificate files (continued fraction / residue / construction) with verification entry points.
+- This lane's output may be labeled at most `verified_by_computation` (exact-checker verification + RUN.yaml trace, re-runnable); numerical candidates are always `conjectural` (D2).
+- All output files carry a provenance header (D3: tools used / input summary / date / verification status); `NUMERICAL_EVIDENCE.md` and `RUN.yaml` must not be omitted.

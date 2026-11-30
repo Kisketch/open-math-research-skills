@@ -1,0 +1,112 @@
+# Frontier Math Suite v3.1 — Open-Problem Mathematics Research Skills
+
+Deploy-ready English skill suite for the full workflow of open-problem mathematics research:
+topic intake → literature seminar → breakthrough forging → rigorous verification →
+adversarial review → evidence-bound writing, with a research desk for project state
+and an autonomous duty engine for unattended periods.
+
+Every skill reasons as an **independent researcher** (Explore → Select → Execute → Audit),
+anchored by `notes/independent-thinking.md`. Every conclusion exits through the single
+acceptance gate: the Lean four-tier verification chain (math-verify-chain).
+
+## 1. Deploy (copy this directory as-is)
+
+```
+frontier-math-suite/
+├── README.md / CHANGELOG.md
+├── notes/      shared-discipline.md · independent-thinking.md · auto-research.md · full-auto-spec.md · breakthrough-patterns.md
+├── skills/     8 × math-*/  (SKILL.md + references/)
+└── scripts/    claim_gate.py · event_append.py · budget_enforcer.py · label_gate.py · frontier.py · prefix_freeze.py · proof_trace.py · auto_research.py
+```
+
+**Do not rearrange, rename, or flatten.** Cross-skill links (`../../notes/...`,
+`../../math-idea-forge/...`, `../../scripts/...`) assume exactly this layout.
+Optional companions (`llm-deep-drive` / `gpt-deep-drive`) ship separately and are NOT
+part of this directory — add them side-by-side only if you want them.
+
+## 2. Entry decision table (start here)
+
+| Your situation | Enter through |
+|---|---|
+| Vague field, looking for a workable open problem | math-intake |
+| Concrete statement but vague quantifiers/bounds | math-intake steps 3–4 |
+| Need prior-art / novelty check | math-seminar |
+| Statement frozen, need attack ideas or proof strategy | math-idea-forge |
+| Have Lean output that needs grading | math-verify-chain |
+| Have a draft that needs hostile review | math-red-team |
+| Verified results ready to become a paper | math-paper-craft |
+| Starting/owning a project, resuming across sessions | math-research-desk |
+| Leaving the machine unattended with a pending board | math-autopilot |
+
+New projects start at **math-research-desk** (sole owner of the project skeleton);
+problem selection goes through **math-intake**; then the relay runs
+seminar → forge → verify → craft → red-team. Gaps and dead ends always write back
+to the registry. For unattended periods, enter through **math-autopilot** — it consumes
+board entries only, never creates tasks.
+
+## 3. The 8 skills
+
+| Skill | Duty in one line |
+|---|---|
+| math-intake | Front desk: vague interest → precise, source-traceable registry entry + attack plan |
+| math-seminar | Bourbaki-style seminar: reproducible search, fidelity reading, restatement, criticism, citations |
+| math-idea-forge | Breakthrough workshop: Lakatos loop + ToT/GoT, prove lane / search lane, exit via verify-chain |
+| math-verify-chain | **Sole acceptance gate:** L1 compile → L2 axiom audit → L3 kernel replay → L4 independent checker |
+| math-red-team | Hostile review: gatekeeper → full referee → cross-model adversarial → kill memo → disclosure |
+| math-paper-craft | Evidence-bound writing: ledger first, exactly-one-anchor per claim, programmatic BibTeX, LaTeX |
+| math-research-desk | Project layer: skeleton, task board, append-only event log, session protocol, handoff |
+| math-autopilot | Unattended duty: claim → attempt → adjudicated write-back → next; invariants + self-adjudication |
+
+## 4. How thinking works here (read once)
+
+Each SKILL.md carries an **Independent-thinking protocol** hook loading
+`notes/independent-thinking.md`: **Explore → Select → Execute → Audit**.
+
+- **Explore:** 3 routes incl. 1 unconventional (idea / obstacle / failure mode each). No final answer.
+- **Select:** one mainline; every rejection carries a concrete written reason.
+- **Execute:** advance; re-check each step's premises before moving on.
+- **Audit (CoVe):** 3–5 independently answerable check questions → answer blind → cross-check mismatches → revised conclusion + change list.
+
+Plus: obstacle-first opening ("the key obstacle is …"), no sycophancy (challenge, don't
+flatter), fresh-context re-derivation for disputed steps, direction-wrong → discard and
+redo (never patch), external verifier beats prose self-review. History of these mechanics:
+the original vendor-neutral mechanism notes (`llm-deep-drive`) are superseded by
+`notes/independent-thinking.md` in this suite.
+
+## 5. Trust labels (D2 — the only vocabulary for "done")
+
+`machine_checked` (L1–L3 + rg zero-hits) · `externally_verified` (L4) ·
+`verified_by_computation` (exact-checker certificate) · `accepted_by_review` ·
+`conjectural` · `unverified`. Review state (`unreviewed → under-review → refereed →
+human-check-pending → human-checked`) is an independent axis: AI review raises review
+state only, never the conclusion tier. Minimum citable standard: L2.
+
+## 6. Guard scripts (the invariants are enforced, not advised)
+
+`scripts/` is the enforcement surface for INV-1/INV-4/INV-5 and the board protocol:
+
+| Script | Enforces |
+|---|---|
+| `claim_gate.py` | Atomic claim/release on the task board (mutual exclusion, no race window) |
+| `event_append.py` | Sole legal `events.jsonl` writer: nine-enum validation, synonym rejection, D9 lesson on abandon |
+| `budget_enforcer.py` | Four-cap ledger (rounds/tokens/seconds/cost): exit 3 = 90% switch, exit 4 = hard stop |
+| `label_gate.py` | Tier-A label interception: grants `machine_checked`/`externally_verified`/`verified_by_computation` only on ladder evidence, else downgrades |
+| `frontier.py` | Numeric frontier from the board; duplicate-id contradiction check; `--out` writes atomically |
+| `prefix_freeze.py` | Prefix-freeze sentinel for shared thinking prompts: `freeze` records SHA256, `check` detects drift |
+| `proof_trace.py` | Proof-reasoning archive: start/step/done/skip per scope; report coverage; gaps feed auto-direction |
+| `auto_research.py` | No-ask auto-direction: candidates → decide (exit 3 = park, never a question) → log-decision |
+
+Guard readiness is a hard prerequisite for math-autopilot: missing/unverified guards →
+refuse duty, never self-build guards. Run everything with `python -I` (isolated, no
+workspace shadowing). See `scripts/README.md` for exact commands and exit codes.
+
+## 7. Version history
+
+v3.0 (this release): full-English deploy layout; independent-thinking core in every skill;
+deployable guard scripts; relative-path fixes; short descriptions with Do-NOT lines.
+Details → `CHANGELOG.md` (including the recommended follow-up: frozen stable pattern IDs).
+The v2.x Chinese lineage is archived upstream and is not shipped here.
+
+## 8. License
+
+Apache-2.0 — see [LICENSE](LICENSE).
