@@ -90,13 +90,13 @@ state only, never the conclusion tier. Minimum citable standard: L2.
 | `claim_gate.py` | Claim/release on the task board under a cross-process file lock (writers that bypass the script are not covered) |
 | `event_append.py` | Sole legal `events.jsonl` writer: nine-enum validation, synonym rejection, D9 lesson on abandon |
 | `budget_enforcer.py` | Four-cap ledger (rounds/tokens/seconds/cost): exit 3 = 90% switch, exit 4 = hard stop |
-| `label_gate.py` | Tier-A label interception: strict L1–L4 & axiom whitelist verification, rejects custom axioms & build errors |
+| `label_gate.py` | Tier-A label interception: checks the L1–L4 logs (each must end with `exit code: 0`) and the axiom whitelist |
 | `frontier.py` | Numeric frontier from the board; duplicate-id contradiction check; `--out` writes atomically |
 | `prefix_freeze.py` | Byte-exact SHA256 prefix-freeze sentinel (`read_bytes`); detects CRLF/LF drift |
 | `proof_trace.py` | Chronological proof-reasoning archive (`start/step/done/skip/invalidate/report/gaps`) with assumption cascade reopen |
 | `pattern_triage.py` | Mechanical Breakthrough-Pattern 1–12 matching & Explore/Audit scaffold orthogonality check |
 | `adjudicate_gate.py` | Isolated AD-1/AD-2 fail-closed dual-verdict gate, append-only `escalation-queue.jsonl`, deadend novelty gate |
-| `subagent_dispatch.py` | Conflict-free waves that also respect active claims; proofs need an independent audit of those exact files before dependents start; `merge-check` compares the worktree's files with the starting commit |
+| `subagent_dispatch.py` | Conflict-free waves that also respect active claims; proofs need an independent audit of those exact files, for that exact version of the node, before dependents start; `merge-check` compares the worktree's files with the starting commit |
 | `guard_lib.py`, `worktree_state.py` | Shared code (not commands): strict input, locks, trace state, budget ledgers, and the worktree check |
 | `auto_research.py` | Autonomous loop (`learn → candidates → decide → fanout → run`) with `--budget` 90% switch, no-progress breaker, parallel lanes & handoff |
 

@@ -20,6 +20,10 @@ rg_scan.log format (any other non-blank line is refused, and so is an empty file
   if N > 0, N lines:       "EXEMPT: <file>:<line> <reason, at least 10 characters>"
   <file> is a relative path without "..". Different spellings of one location count once
   (./a.lean:1, A.lean:1 and a.lean:01 are all the same location).
+L1.log, L2_axioms.log, L3_fresh.log and L4.log must each end with the line "exit code: 0", the
+exit status of the command itself. Every other "exit code:" line must also be 0. For example:
+  lake build > L1.log 2>&1; echo "exit code: $?" >> L1.log     (not after a pipe such as `| tee`)
+Logs that show errors are refused as well, but that text check cannot know every error message.
 Every log must be valid UTF-8 without NUL characters; PowerShell's UTF-16 output is refused.
 The gate checks these records; it does not run the scan itself.
 Exit codes: 0 = label granted; 1 = downgraded (prints the fallback label); 2 = usage error.
@@ -45,11 +49,13 @@ LOWER_LABELS = {"conjectural", "unverified", "accepted_by_review"}
 SCAN_COUNT_PAT = re.compile(r"(?:total:\s*)?([0-9]{1,9})\s+(?:matches|hits)", re.I | re.A)
 SCAN_EXEMPT_PAT = re.compile(r"EXEMPT:\s+(\S+):([0-9]{1,9})\s+(\S.{9,})")
 ANSI_PAT = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-NOT_RUN_PAT = re.compile(r"command not found|not recognized as|no such file or directory", re.I)
+CHECKER_PAT = re.compile(r"command not found|not recognized as|no such file or directory|uncaught exception"
+                         r"|found a problem|\bnot ok\b|\b0*[1-9][0-9]* (?:errors?|failures?)\b", re.I)
+EXIT_PAT = re.compile(r"^[ \t]*exit code:.*$", re.I | re.M)
 
 AXIOM_ALLOW = {"propext", "Classical.choice", "Quot.sound"}
 CHEAT_PAT = re.compile(r"sorryAx|native_decide|skipKernelTC|implemented_by|unsafeBuiltin|\baxiom\s+\w+")
-ERROR_PAT = re.compile(r"(?:^|\n)\s*(?:[^\n]*:\d+:\d+:\s*error:|error:|build failed|lake (?:build )?failed|failed with exit)", re.I)
+ERROR_PAT = re.compile(r"(?:^|\n)\s*(?:[^\n]*:\d+:\d+:\s*error(?:\([^)\n]*\))?:|error(?:\([^)\n]*\))?:|build failed|lake (?:build )?failed|failed with exit)", re.I)
 FRESH_NEG_PAT = re.compile(r"\b(?:not|no|without|skip(?:ped)?)\s+(?:--\s*)?fresh\b|\bfresh\s+(?:skipped|disabled|false)\b", re.I)
 
 
@@ -62,6 +68,13 @@ def read(p: Path) -> str:
     if "\x00" in text:
         raise guard.GuardError(f"{p.name} contains NUL characters (is it UTF-16?); save it as UTF-8")
     return ANSI_PAT.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def check_exit(name: str, text: str) -> list[str]:
+    last = text.rstrip().split("\n")[-1]
+    if last != "exit code: 0" or any(x.strip() != "exit code: 0" for x in EXIT_PAT.findall(text)):
+        return [f"{name} must end with 'exit code: 0' and show no other exit code"]
+    return []
 
 
 def check_l2_axioms(l2_text: str) -> list[str]:
@@ -134,6 +147,8 @@ def check_machine(ev: Path) -> list:
     if problems:
         return problems
     l1_text, l2_text, l3_text = read(l1), read(l2), read(l3)
+    for log, text in ((l1, l1_text), (l2, l2_text), (l3, l3_text)):
+        problems.extend(check_exit(log.name, text))
     if not l1_text.strip():
         problems.append("L1.log is empty")
     elif ERROR_PAT.search(l1_text):
@@ -148,8 +163,8 @@ def check_machine(ev: Path) -> list:
     else:
         if ERROR_PAT.search(l3_text):
             problems.append("L3_fresh.log shows replay error")
-        if NOT_RUN_PAT.search(l3_text):
-            problems.append("L3_fresh.log shows that the checker did not run")
+        if CHECKER_PAT.search(l3_text):
+            problems.append("L3_fresh.log shows that the checker failed or did not run")
         if FRESH_NEG_PAT.search(l3_text):
             problems.append("L3_fresh.log indicates --fresh was skipped or disabled")
         elif not re.search(r"--fresh\b|\bfresh\b", l3_text, re.I):
@@ -202,7 +217,8 @@ def grade(label: str, ev: Path, want_l4: bool) -> int:
             problems.append("missing L4.log (independent checker)")
         else:
             l4_text = read(l4)
-            if ERROR_PAT.search(l4_text) or NOT_RUN_PAT.search(l4_text) or re.search(r"\b(?:fail(?:ed)?|reject(?:ed)?)\b", l4_text, re.I):
+            problems.extend(check_exit(l4.name, l4_text))
+            if ERROR_PAT.search(l4_text) or CHECKER_PAT.search(l4_text) or re.search(r"\b(?:fail(?:ed)?|reject(?:ed)?)\b", l4_text, re.I):
                 problems.append("L4.log shows failure/rejection")
             elif not re.search(r"\bpass(?:ed)?\b|\bok\b", l4_text, re.I):
                 problems.append("L4.log shows no pass")

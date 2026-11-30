@@ -40,10 +40,13 @@ Safety notes:
   scope. This is checked against the trace even without --learned. To allow one, set
   "stop_loss_override" in that scope's acceptance item to a reason of at least 10 characters.
   A target reworded as new text is a new route here; use --deadends to look for those.
-- With --budget, a ledger or usage amount that is not a finite, non-negative number stops
-  the run (exit 4). A missing or null amount counts as 0.
-- A damaged trace record stops every command (exit 2). If `run` stops on any error, it
-  records a run_error in the round log and writes the handoff file.
+- With --budget, each round is charged as soon as its hooks end, before anything else can
+  fail. Usage counts even if the rest of the report is refused. A ledger or usage amount that
+  is not a finite, non-negative number stops the run (exit 4). A missing or null amount counts
+  as 0, and so does usage that cannot be known: no readable report, or a hook that timed out.
+- A damaged trace record stops every command (exit 2). If `run` stops on an error, it tries
+  both to record a run_error in the round log and to write the handoff file; if one of them
+  cannot be written, the error message says so.
 - WIN, DONE-SUCCESS and "converged" are based on self-reported results. They are not audits,
   and they never replace an independent review.
 """
@@ -52,8 +55,8 @@ import hashlib
 import importlib.util
 import json
 import locale
+import math
 import os
-import re
 import shlex
 import subprocess
 import sys
@@ -65,10 +68,18 @@ from pathlib import Path
 DEFAULT_TRACE = "verification/proof_traces.jsonl"
 FAIL_PENALTY = 2
 SKIP_RETRY_VALUE = 2
-OPTIONS = {"task", "acceptance", "trace", "probes", "learned", "deadends", "quarantine", "format", "out",
-           "candidates", "max-cost", "fanout", "round-log", "decision", "lanes", "results", "window", "rounds",
-           "budget", "no-progress-limit", "handoff", "escalate", "execute"}
-FLAGS = {"precedent", "parallel", "plateau"}
+OPTIONS = {
+    "candidates": {"task", "acceptance", "trace", "probes", "learned", "deadends", "quarantine", "format", "out"},
+    "decide": {"candidates", "max-cost", "fanout", "format", "out"},
+    "log-decision": {"round-log", "decision", "format"},
+    "learn": {"task", "trace", "format", "out"},
+    "fanout": {"decision", "lanes", "format", "out"},
+    "adjudicate": {"fanout", "results", "format", "out"},
+    "converge": {"task", "acceptance", "trace", "round-log", "window", "format"},
+    "run": {"task", "acceptance", "trace", "round-log", "rounds", "lanes", "window", "max-cost", "probes", "budget",
+            "no-progress-limit", "handoff", "escalate", "deadends", "quarantine", "execute", "format"},
+}
+FLAGS = {"candidates": {"precedent", "plateau"}, "run": {"parallel", "plateau"}}
 STOPWORDS = {
     "the", "a", "an", "of", "to", "in", "for", "and", "or", "with", "via", "by", "on", "is",
     "are", "that", "this", "from", "failed", "failure", "attempt", "route", "conjecture",
@@ -116,7 +127,8 @@ def load_items(path_str: str, what: str, key: str) -> list:
 def save_json(path_str: str, payload: dict) -> None:
     p = Path(path_str)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+                 errors="backslashreplace")
 
 
 def append_jsonl(path_str: str, rec: dict) -> None:
@@ -178,16 +190,8 @@ def scope_success(task: str, recs: list) -> tuple[set, dict]:
     return ok, {s: st["state"] for s, st in stats.items()}
 
 
-def _tokens(text: str) -> set[str]:
-    return {t for t in re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]{2,}", text.lower())
-            if t not in STOPWORDS and len(t) > 1}
-
-
 def _text_similarity(a: str, b: str) -> float:
-    ta, tb = _tokens(a), _tokens(b)
-    if not ta or not tb:
-        return 0.0
-    return len(ta & tb) / len(ta | tb)
+    return guard.overlap(a, b, STOPWORDS)
 
 
 def _novelty_reject(text: str, corpus: list, gate, threshold: float = 0.60) -> tuple[bool, float, str]:
@@ -464,6 +468,8 @@ def cmd_fanout(kv: dict) -> int:
     lanes_n = guard.number(kv, "lanes", 3)
     decision = guard.read_object(kv["decision"], "decision file")
     lanes = decision.get("lanes") or ([decision["chosen"]] if decision.get("chosen") else [])
+    if not isinstance(lanes, list) or not all(isinstance(c, dict) and guard.clean(c.get("id")) for c in lanes):
+        raise guard.GuardError("the decision's lanes must be a list of objects with a text 'id'")
     lanes = lanes[:max(1, lanes_n)]
     if not lanes:
         return err("decision carries no lanes (parked?). Nothing to fan out.")
@@ -477,7 +483,7 @@ def cmd_fanout(kv: dict) -> int:
         print(f"[auto-research] fanned out to {len(payload['lanes'])} lane(s):")
         for lane in payload["lanes"]:
             c = lane["candidate"]
-            print(f"  lane {lane['lane']}: {c['kind']} {c['id']} "
+            print(f"  lane {lane['lane']}: {c.get('kind', '')} {c['id']} "
                   f"(value={c.get('value')} cost={c.get('cost')})")
     return 0
 
@@ -489,11 +495,14 @@ def cmd_adjudicate(kv: dict) -> int:
     results = load_json(kv["results"], "results")
     lanes = fanout.get("lanes", [])
     outs = results.get("results", []) if isinstance(results, dict) else results
-    if not isinstance(outs, list) or not all(isinstance(r, dict) and type(r.get("lane")) is int for r in outs):
-        raise guard.GuardError("each result must be an object with a whole-number 'lane'")
+    for what, rows in (("lane", lanes), ("result", outs)):
+        if not isinstance(rows, list) or not all(isinstance(r, dict) and type(r.get("lane")) is int for r in rows):
+            raise guard.GuardError(f"each {what} must be an object with a whole-number 'lane'")
+        if len({r["lane"] for r in rows}) != len(rows):
+            raise guard.GuardError(f"more than one {what} has the same 'lane' number")
+    if not all(isinstance(lane.get("candidate", {}), dict) for lane in lanes):
+        raise guard.GuardError("each lane's 'candidate' must be an object")
     by_lane = {r["lane"]: r for r in outs}
-    if len(by_lane) != len(outs):
-        raise guard.GuardError("a lane has more than one result")
 
     scored = []
     for lane in lanes:
@@ -627,13 +636,19 @@ def _split_cmd(cmd: str) -> list[str]:
 
 
 def _parse_hook_output(stdout: bytes, stderr: bytes, rc: int, res_file: Path) -> dict:
-    """A valid structured result, or a failure. A nonzero exit code is always a failure."""
+    """A valid structured result, or a failure. A nonzero exit code is always a failure.
+
+    Usage is kept even if the rest of the report is refused, so it is always charged.
+    """
     tail = stderr.decode("utf-8", "replace").strip().split("\n")[-1][:300]
+    res: dict = {}
     try:
-        res = _reported_result(stdout, res_file)
+        res = _read_report(stdout, res_file)
+        _check_report(res)
     except guard.GuardError as exc:
         reason = f"execute hook exited with code {rc}" if rc else f"the hook gave no valid result: {exc}"
-        return {"status": "failure", "evidence": tail or f"exit_code={rc}", "lesson": reason}
+        return {"status": "failure", "evidence": tail or f"exit_code={rc}", "lesson": reason,
+                **{k: res[k] for k in ("tokens", "cost") if k in res}}
     if rc != 0 and res["status"] != "failure":
         res = {**res, "reported_status": res["status"], "status": "failure",
                "lesson": f"execute hook exited with code {rc} but reported '{res['status']}'"}
@@ -650,23 +665,27 @@ def _decode_output(data: bytes) -> str:
     raise guard.GuardError("its output is not valid text")
 
 
-def _reported_result(stdout: bytes, res_file: Path) -> dict:
-    """The result file if there is one, else the whole output or its last line."""
+def _read_report(stdout: bytes, res_file: Path) -> dict:
+    """The JSON object in the result file if there is one, else in the whole output or its last line."""
     if os.path.lexists(res_file):
-        res = guard.read_json(res_file, "its result file")
-    else:
-        text = _decode_output(stdout).strip()
-        try:
-            res = guard.parse_json(text, "its output")
-        except guard.GuardError:
-            res = guard.parse_json(text.split("\n")[-1], "the last line of its output")
-    if not isinstance(res, dict) or res.get("status") not in guard.OUTCOMES:
-        raise guard.GuardError(f"it needs a JSON object with 'status' set to one of {'|'.join(guard.OUTCOMES)}")
+        return guard.read_object(res_file, "its result file")
+    text = _decode_output(stdout).strip()
+    try:
+        res = guard.parse_json(text, "its output")
+    except guard.GuardError:
+        res = guard.parse_json(text.split("\n")[-1], "the last line of its output")
+    if not isinstance(res, dict):
+        raise guard.GuardError("its output must be a JSON object")
+    return res
+
+
+def _check_report(res: dict) -> None:
+    if res.get("status") not in guard.OUTCOMES:
+        raise guard.GuardError(f"'status' must be one of {'|'.join(guard.OUTCOMES)}")
     if res["status"] != "failure" and not guard.clean(res.get("evidence")):
         raise guard.GuardError(f"status '{res['status']}' needs text in 'evidence'")
     if not all(isinstance(res.get(k, ""), str) for k in ("evidence", "lesson")):
         raise guard.GuardError("'evidence' and 'lesson' must be text")
-    return res
 
 
 def run_execute_hook(execute_cmd: str, plan: dict, tmp_dir: Path) -> dict:
@@ -706,7 +725,10 @@ def charge_usage(ledger_path: Path, elapsed: float, results: list) -> tuple[str,
     amounts, bad = {"rounds": 1, "seconds": elapsed}, []
     for key in ("tokens", "cost"):
         values = [0 if r.get(key) is None else r[key] for r in results]
-        total = sum(values) if all(guard.is_amount(v) for v in values) else None
+        try:
+            total = math.fsum(values) if all(guard.is_amount(v) for v in values) else None
+        except OverflowError:
+            total = None
         if guard.is_amount(total):
             amounts[key] = total
         else:
@@ -737,7 +759,7 @@ def write_handoff(path: str, task: str, rnd: int, reason: str, trace_path: Path,
         lines.append(f"- Notes: {extra_note}")
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8", errors="backslashreplace")
 
 
 def _record_escalation(queue_path: str, source: str, outcome: str, dissent: str) -> None:
@@ -758,21 +780,33 @@ def _record_escalation(queue_path: str, source: str, outcome: str, dissent: str)
 
 
 def cmd_run(kv: dict) -> int:
-    """Run the loop. Any error leaves a run_error record and a handoff file, then exits 2."""
+    """Run the loop. An error leaves a run_error record and a handoff file if it can, then exits 2."""
     if not kv.get("task") or not kv.get("acceptance"):
         return err("run requires --task T --acceptance A.json.")
     try:
         return run_rounds(kv)
     except Exception as exc:
         message = str(exc) if isinstance(exc, guard.GuardError) else f"{type(exc).__name__}: {exc}"
-        if kv.get("handoff"):
-            p = Path(kv["handoff"])
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(f"## Duty handoff summary ({now()[:10]})\n- Task: `{kv['task']}`\n"
-                         f"- Stop / exit trigger: error: {message}\n", encoding="utf-8", errors="backslashreplace")
-        append_jsonl(kv.get("round-log", "rounds.jsonl"),
-                     {"ts": now(), "type": "run_error", "task": kv["task"], "error": message})
-        raise guard.GuardError(f"run stopped: {message}") from exc
+
+        def record() -> None:
+            append_jsonl(kv.get("round-log", "rounds.jsonl"),
+                         {"ts": now(), "type": "run_error", "task": kv["task"], "error": message})
+
+        def handoff() -> None:
+            if kv.get("handoff"):
+                p = Path(kv["handoff"])
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(f"## Duty handoff summary ({now()[:10]})\n- Task: `{kv['task']}`\n"
+                             f"- Stop / exit trigger: error: {message}\n", encoding="utf-8",
+                             errors="backslashreplace")
+
+        failed = []
+        for what, write in (("run_error record", record), ("handoff file", handoff)):
+            try:
+                write()
+            except Exception as second:
+                failed.append(f"the {what} could not be written ({second})")
+        raise guard.GuardError("; ".join([f"run stopped: {message}", *failed])) from exc
 
 
 def run_rounds(kv: dict) -> int:
@@ -890,6 +924,18 @@ def run_rounds(kv: dict) -> int:
             hook_outs = [(pl["lane"], run_execute_hook(execute_cmd, pl, tmp)) for pl in plans]
         elapsed = time.monotonic() - t0
 
+        # Charge the round now, before anything else can fail; stop only after it is logged.
+        budget_stop_args = None
+        if budget_file:
+            try:
+                label, keys = charge_usage(budget_file, elapsed, [res for _, res in hook_outs])
+                detail = ("a hook reported an amount that is not a finite, non-negative number"
+                          if label == "budget_invalid_usage" else "")
+            except guard.GuardError as exc:
+                label, keys, detail = "budget_invalid_ledger", [], str(exc)
+            if label:
+                budget_stop_args = (label, keys, rnd, detail)
+
         outs = []
         for lane_id, res in hook_outs:
             outs.append({
@@ -921,14 +967,8 @@ def run_rounds(kv: dict) -> int:
         no_prog_streak = 0 if done_now - ever_done else no_prog_streak + 1
         ever_done |= done_now
 
-        if budget_file:
-            try:
-                label, keys = charge_usage(budget_file, elapsed, [res for _, res in hook_outs])
-            except guard.GuardError as exc:
-                return stop_for_budget("budget_invalid_ledger", [], rnd, str(exc))
-            if label:
-                return stop_for_budget(label, keys, rnd, "a hook reported an amount that is not a finite, "
-                                       "non-negative number" if label == "budget_invalid_usage" else "")
+        if budget_stop_args:
+            return stop_for_budget(*budget_stop_args)
 
         if no_prog_limit > 0 and no_prog_streak >= no_prog_limit:
             conv_after = evaluate_convergence(task, trace_path, window, kv["acceptance"])
@@ -967,13 +1007,11 @@ def run_rounds(kv: dict) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) < 2 or sys.argv[1] not in (
-            "candidates", "decide", "log-decision", "learn", "fanout",
-            "adjudicate", "converge", "run"):
+    if len(sys.argv) < 2 or sys.argv[1] not in OPTIONS:
         print(__doc__)
         return 2
     action = sys.argv[1]
-    kv = guard.parse_options(sys.argv[2:], OPTIONS, FLAGS)
+    kv = guard.parse_options(sys.argv[2:], OPTIONS[action], FLAGS.get(action, set()))
     if action == "candidates":
         return cmd_candidates(kv)
     if action == "decide":

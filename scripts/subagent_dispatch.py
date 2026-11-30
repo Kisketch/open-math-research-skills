@@ -28,23 +28,28 @@ its "audits" list (default: all its deps) and returns "audit_verdicts": {"<id>":
 even after another audit passed it. Other roles only need to be done; they are listed
 separately in packets as upstream_done_deps. A dep that is not in the DAG needs a passing audit.
 
-Version rule: each submission has its own ID (done_id) and records a hash of every tracked or
-non-ignored file in its mutable_scope. An audit applies only to that ID and those files. Each
-result also records the versions of the results it used. A result becomes STALE if one of
-those changes or is no longer verified, and an audit stops counting if the audit itself, or
-anything else it used, does (guard_lib.scope_states). merge-check --worktree also compares
-the files of every result used, directly or indirectly, with their recorded hashes, so the
-worktree must contain them unchanged. ready-batch and packet do this only with --worktree;
-without it, changed files are found at merge-check.
+Version rule: each submission has its own version and records two hashes: one of every tracked
+or non-ignored file in its mutable_scope, and one of its DAG node (everything except priority
+and cost, so editing the statement, checker_cmd, deps, role or scope makes the result STALE).
+An audit applies only to that version, those files and that node. Each result also records
+the versions of the results it used. A result becomes STALE if one of those changes or is no
+longer verified, and an audit stops counting if the audit itself, or anything else it used,
+does (guard_lib.scope_states). merge-check --worktree applies the same rules to the files in
+that worktree, so it must contain, unchanged, the files of every result used, of their audits
+(the reports too), and of everything those used, directly or indirectly. ready-batch and
+packet check files only with --worktree; without it, changed files are found at merge-check.
+A result recorded with proof_trace.py has no file or node hash: it gets a new version each
+time, but edits to its files or its node are not noticed.
 
 Scope rule: mutable_scope and artifacts are relative paths. Absolute paths, "..", ".git", and
 names that Windows would change are refused, and so are scopes that overlap the shared
 read-only files. --write-trace requires --dag, --worktree and --base, and the packet must
-match the DAG. The coordinator supplies --base, the full ID of the commit the worker started
-from. Every committed, staged, unstaged or untracked change since then must be in scope and
-declared, except those that worktree_state.py lists as not checked (such as files ignored by
-.gitignore). Merge only the state that was checked: "head" in the output, plus the
-uncommitted changes in that worktree.
+match its node in the DAG. The coordinator supplies --base, the full ID of the commit the
+worker started from. Everything that now differs from that commit must be in scope and
+declared, whether committed, staged, unstaged or untracked, except what worktree_state.py
+lists as not checked (such as files ignored by .gitignore). That file also lists the
+repositories that are refused, such as those with submodules or new merge commits. Merge only
+the state that was checked: "head" in the output, plus the uncommitted changes in that worktree.
 
 Limits: session IDs are self-reported, so the coordinator must assign them, and it must keep
 packets, the DAG, the board and the trace where workers cannot change them. Active claims
@@ -86,8 +91,6 @@ SHARED_READ_ONLY = (
 AUDIT_ROLES = {"verifier", "auditor"}
 AUDIT_REQUIRED_ROLES = {"prover", "explorer", "writer"}
 AUDIT_VERDICTS = {"PASSED", "FAILED"}
-CLOSED_BOARD_STATUSES = {"done", "proved", "verified", "machine_checked",
-                         "externally_verified", "abandoned", "unresolved"}
 TIER_A_LABELS = {"machine_checked", "externally_verified", "verified_by_computation"}
 CLAIM_TIERS = TIER_A_LABELS | {"conjectural", "unverified", "accepted_by_review"}
 OPTIONS = {
@@ -169,29 +172,48 @@ def load_dag(path: str) -> dict:
     return dag
 
 
-def changed_scopes(states: dict, snapshot, scopes=None) -> set[str]:
-    """Which submissions (default: all) have files that differ from what they recorded."""
+def changed_scopes(states: dict, snapshot) -> set[str]:
+    """Submissions whose files differ from what they recorded."""
     out = set()
-    for scope in states if scopes is None else scopes:
-        done = states[scope]["done"] or {}
-        content = done.get("content")
+    for scope, s in states.items():
+        content = (s["done"] or {}).get("content")
         if content and snapshot.content_id(content.get("scope", "")) != content.get("id"):
             out.add(scope)
     return out
 
 
-def load_states(task: str, kv: dict) -> dict:
-    """Trace state; with --worktree, a submission whose files have changed is STALE."""
-    recs = guard.load_trace(kv.get("trace", DEFAULT_TRACE))
+def node_hash(node: dict) -> str:
+    """Hash of everything in the node except what only affects scheduling."""
+    spec = {k: v for k, v in node.items() if k not in ("priority", "cost")}
+    return "sha256:" + hashlib.sha256(json.dumps(spec, sort_keys=True).encode("ascii")).hexdigest()
+
+
+def edited_nodes(states: dict, nodes: list) -> set[str]:
+    """Submissions that were made for a different version of their DAG node."""
+    out = set()
+    for n in nodes:
+        recorded = ((states.get(n["id"]) or {}).get("done") or {}).get("node_hash")
+        if recorded and recorded != node_hash(n):
+            out.add(n["id"])
+    return out
+
+
+def current_states(task: str, recs: list, nodes: list, snapshot=None) -> tuple[dict, set[str]]:
+    """Trace state, where submissions whose node or files have changed are STALE, and those submissions."""
     states = guard.scope_states(task, recs)
+    changed = edited_nodes(states, nodes) | (changed_scopes(states, snapshot) if snapshot else set())
+    return (guard.scope_states(task, recs, frozenset(changed)) if changed else states), changed
+
+
+def load_states(dag: dict, kv: dict) -> dict:
+    snapshot = None
     if kv.get("worktree"):
         try:
-            changed = changed_scopes(states, worktree_state.inspect(kv["worktree"]))
+            snapshot = worktree_state.inspect(kv["worktree"])
         except worktree_state.WorktreeError as exc:
             raise guard.GuardError(str(exc)) from None
-        if changed:
-            states = guard.scope_states(task, recs, frozenset(changed))
-    return states
+    recs = guard.load_trace(kv.get("trace", DEFAULT_TRACE))
+    return current_states(dag["task"], recs, dag["nodes"], snapshot)[0]
 
 
 def is_done(states: dict, node_id: str) -> bool:
@@ -202,8 +224,8 @@ def is_verified(states: dict, node_id: str) -> bool:
     return node_id in states and states[node_id]["verified"]
 
 
-def done_id(states: dict, node_id: str) -> str:
-    return (states[node_id]["done"] or {}).get("done_id", "") if node_id in states else ""
+def version(states: dict, node_id: str) -> str:
+    return states[node_id]["version"] if node_id in states else ""
 
 
 def audit_targets(node: dict) -> list[str]:
@@ -246,25 +268,6 @@ def scope_problem(scope) -> str:
     return f"mutable_scope {scope!r} overlaps the shared read-only path '{zone}'" if zone else ""
 
 
-def load_claims(board_path: str) -> dict[str, dict]:
-    """Claimed board entries by id. A board that cannot be read exactly is an error."""
-    if not board_path:
-        return {}
-    entries = guard.read_object(board_path, "task board").get("entries")
-    if not isinstance(entries, list):
-        raise guard.GuardError("the task board needs an 'entries' list")
-    claims, seen = {}, set()
-    for i, e in enumerate(entries, 1):
-        owner = e.get("claimed_by") if isinstance(e, dict) else 0
-        if not (owner is None or isinstance(owner, str)) or not guard.clean(e.get("id")) or e["id"] in seen:
-            raise guard.GuardError(f"task board entry {i} has a missing, duplicate or wrongly typed "
-                                   "'id' or 'claimed_by'")
-        seen.add(e["id"])
-        if owner:
-            claims[e["id"]] = e
-    return claims
-
-
 def canonical_rel(path) -> str | None:
     """Canonical relative path, or None if it is unsafe or could mean different files.
 
@@ -302,8 +305,6 @@ def check_changes(snapshot, scope: str, declared: list[str]) -> list[str]:
     real_scope = os.path.realpath(os.path.join(root, scope))
     if real_scope != os.path.join(root, *scope.split("/")):
         issues.append(f"mutable_scope '{scope}' goes through a symlink")
-    issues.extend(f"submodule '{p}' inside mutable_scope is not supported"
-                  for p in sorted(snapshot.submodules) if is_within(p, scope) or is_within(scope, p))
     for path in sorted(snapshot.changed):
         # These are real names, so "\\" is part of a name here, never a separator.
         rel = canonical_rel(path) if "\\" not in path else None
@@ -326,14 +327,14 @@ def check_changes(snapshot, scope: str, declared: list[str]) -> list[str]:
 def cmd_ready_batch(kv: dict) -> int:
     dag = load_dag(kv.get("dag", ""))
     task, nodes = dag["task"], dag["nodes"]
-    states = load_states(task, kv)
+    states = load_states(dag, kv)
     done_ids = {s for s in states if is_done(states, s)}
     roles = node_roles(nodes)
-    claims = load_claims(kv.get("board", ""))
+    board = {e["id"]: e for e in guard.load_board(kv["board"])} if kv.get("board") else {}
     by_id = {n["id"]: n for n in nodes}
     active: list[tuple[str, object]] = []  # (claim id, scope); an unclear scope conflicts with everything
-    for cid, entry in claims.items():
-        if guard.clean(entry.get("status")).lower() not in CLOSED_BOARD_STATUSES:
+    for cid, entry in board.items():
+        if entry.get("claimed_by") and not guard.is_closed(entry):
             if cid in by_id:
                 active.append((cid, node_scope(by_id[cid])))
             if cid not in by_id or "mutable_scope" in entry:
@@ -346,10 +347,12 @@ def cmd_ready_batch(kv: dict) -> int:
         nid = n["id"]
         if nid in done_ids:
             continue
-        if nid in claims:
-            blocked.append({"id": nid, "reason": f"claimed by '{claims[nid]['claimed_by']}' on the task board "
-                                                 f"(status: {claims[nid].get('status', '?')}); to run it again, "
-                                                 "release the claim with claim_gate.py"})
+        entry = board.get(nid, {})
+        if entry.get("claimed_by") or guard.is_closed(entry):
+            blocked.append({"id": nid, "reason": f"on the task board, its status is '{entry.get('status')}' and it is "
+                                                 f"claimed by '{entry.get('claimed_by') or 'nobody'}'; to run it "
+                                                 "again, release any claim with claim_gate.py and set the status "
+                                                 "to 'unclaimed'"})
             continue
         problem = scope_problem(node_scope(n))
         if problem:
@@ -412,7 +415,7 @@ def cmd_packet(kv: dict) -> int:
         raise guard.GuardError(f"node '{nid}' not found in DAG.")
     role = node.get("role", "prover")
 
-    states = load_states(task, kv)
+    states = load_states(dag, kv)
     roles = node_roles(dag["nodes"])
     scope = node_scope(node)
     problem = scope_problem(scope)
@@ -437,7 +440,8 @@ def cmd_packet(kv: dict) -> int:
     for d in node.get("deps", []):
         if d in targets:
             continue
-        info = {k: states[d]["done"].get(k, "") for k in ("outcome", "evidence", "lesson", "done_id")}
+        info = {k: states[d]["done"].get(k, "") for k in ("outcome", "evidence", "lesson")}
+        info["done_id"] = version(states, d)
         (upstream if is_verified(states, d) else done_only)[d] = info
 
     prefix_sha = ""
@@ -459,6 +463,7 @@ def cmd_packet(kv: dict) -> int:
         "ts": now(),
         "task": task,
         "node_id": nid,
+        "node_hash": node_hash(node),
         "worker_session_id": session,
         "role": role,
         "statement": node.get("statement", ""),
@@ -557,9 +562,10 @@ def packet_issues(pkt: dict, dag: dict) -> list[str]:
         return [f"node '{pkt['node_id']}' of task '{pkt['task']}' is not in the DAG"]
     targets = set(audit_targets(node))
     inputs = set(pkt["upstream_verified_deps"]) | set(pkt["upstream_done_deps"])
-    expected = {"role": node.get("role", "prover"), "mutable_scope": node_scope(node)}
-    issues = [f"the packet's {k} {pkt[k]!r} does not match the DAG ({v!r})"
-              for k, v in expected.items() if pkt[k] != v]
+    expected = {"role": node.get("role", "prover"), "mutable_scope": node_scope(node),
+                "node_hash": node_hash(node), **{k: node.get(k, "") for k in ("statement", "blocker", "checker_cmd")}}
+    issues = [f"the packet's {k} {pkt.get(k)!r} does not match the DAG ({v!r}); make a new packet"
+              for k, v in expected.items() if pkt.get(k) != v]
     if set(pkt["audit_targets"]) != targets or inputs != set(node.get("deps", [])) - targets:
         issues.append("the packet's deps or audit targets do not match the DAG")
     return issues
@@ -567,7 +573,7 @@ def packet_issues(pkt: dict, dag: dict) -> list[str]:
 
 def check_packet(pkt: dict) -> dict:
     """Refuse a packet with a missing or wrongly typed field; `packet` always writes them all."""
-    for k in ("task", "node_id", "role", "mutable_scope"):
+    for k in ("task", "node_id", "node_hash", "role", "mutable_scope"):
         if not guard.clean(pkt.get(k)):
             raise guard.GuardError(f"the packet has no valid '{k}'; make it again")
     if not guard.valid_session(pkt.get("worker_session_id")):
@@ -579,34 +585,43 @@ def check_packet(pkt: dict) -> dict:
     return pkt
 
 
-def state_issues(pkt: dict, status: str, verdicts: dict, states: dict, roles: dict | None, snapshot) -> list[str]:
-    """Problems with the results this one used or audited, given the current trace."""
+def supporting(states: dict, names) -> set[str]:
+    """These results, their audits, and everything those used, directly or indirectly."""
+    seen: set[str] = set()
+    todo = list(names)
+    while todo:
+        name = todo.pop()
+        done = (states.get(name) or {}).get("done")
+        if name not in seen and done:
+            seen.add(name)
+            todo.extend(done.get("dep_done_ids", {}))
+            todo.extend(states[name]["auditors"])
+    return seen
+
+
+def state_issues(pkt: dict, status: str, verdicts: dict, recs: list, nodes: list | None, snapshot) -> list[str]:
+    """Problems with the results this one used or audited, given the trace, the DAG and the worktree."""
     issues = []
     verified_deps, targets = pkt["upstream_verified_deps"], pkt["audit_targets"]
     used = {**verified_deps, **pkt["upstream_done_deps"]}
+    # A FAILED verdict from an unfinished audit needs no particular files.
+    states, changed = current_states(pkt["task"], recs, nodes or [], snapshot if status == "success" else None)
     if status == "success":
         for d, info in used.items():
-            if roles is not None and d not in verified_deps and needs_audit(d, roles, states):
+            if nodes is not None and d not in verified_deps and needs_audit(d, node_roles(nodes), states):
                 # It must be recorded as verified, or losing its audit would not make this result stale.
                 issues.append(f"dependency '{d}' needs an audit, but the packet does not list it as verified")
-            elif (not is_done(states, d) or done_id(states, d) != info["done_id"]
+            elif (not is_done(states, d) or version(states, d) != info["done_id"]
                     or (d in verified_deps and not is_verified(states, d))):
                 issues.append(f"dependency '{d}' has changed or is not verified; start again with a new packet")
     for t in targets if status == "success" else verdicts:
-        if not is_done(states, t) or done_id(states, t) != targets[t]["done_id"]:
+        if not is_done(states, t) or version(states, t) != targets[t]["done_id"]:
             issues.append(f"audit target '{t}' has changed since the packet was made; audit it again")
         else:
             issues.extend(filter(None, [independence_problem(states, t, pkt["worker_session_id"])]))
-    if status == "success" and snapshot and not issues:
-        seen: set[str] = set()
-        todo = [*used, *targets]
-        while todo:
-            scope = todo.pop()
-            if scope not in seen:
-                seen.add(scope)
-                todo.extend(states[scope]["done"].get("dep_done_ids", {}))
-        issues.extend(f"the files of '{d}' in this worktree differ from its recorded submission; "
-                      f"restore them, or submit '{d}' again" for d in sorted(changed_scopes(states, snapshot, seen)))
+    if issues and changed:
+        issues.extend(f"the DAG node or the files of '{d}' differ from its recorded submission; "
+                      f"restore them, or submit '{d}' again" for d in sorted(changed & supporting(states, [*used, *targets])))
     return issues
 
 
@@ -623,7 +638,7 @@ def trace_records(pkt: dict, res: dict, verdicts: dict, declared: list[str], sna
                      "would-change-if": res.get("would_change_if", "")})
     done = {**base, "event": "trace_done", "outcome": status,
             "evidence": res.get("evidence") or f"subagent:{session}", "session_id": session, "role": pkt["role"],
-            "artifacts": declared, "commit": snapshot.head,
+            "node_hash": pkt["node_hash"], "artifacts": declared, "commit": snapshot.head,
             "content": {"scope": scope, "id": snapshot.content_id(scope), "files": len(snapshot.files(scope))},
             "dep_done_ids": {d: info["done_id"] for d, info in used.items()},
             "verified_deps": sorted(pkt["upstream_verified_deps"]), "audited": sorted(targets)}
@@ -658,10 +673,10 @@ def cmd_merge_check(kv: dict) -> int:
         issues.append("--write-trace requires --dag, --worktree and --base (the worker's starting commit)")
     status, role = res.get("status"), pkt["role"]
 
-    roles = None
+    nodes = None
     if kv.get("dag"):
         dag = load_dag(kv["dag"])
-        roles = node_roles(dag["nodes"])
+        nodes = dag["nodes"]
         issues.extend(packet_issues(pkt, dag))
 
     targets, verdicts = pkt["audit_targets"], res.get("audit_verdicts", {})
@@ -698,7 +713,7 @@ def cmd_merge_check(kv: dict) -> int:
                 issues.append(f"change check failed: {exc}")
 
     def against(recs: list) -> list[str]:
-        return state_issues(pkt, status, verdicts, guard.scope_states(pkt["task"], recs), roles, snapshot)
+        return state_issues(pkt, status, verdicts, recs, nodes, snapshot)
 
     issues.extend(against(guard.load_trace(trace_path)))
     payload = {"ok": not issues, "node_id": pkt["node_id"], "status": status, "issues": issues,

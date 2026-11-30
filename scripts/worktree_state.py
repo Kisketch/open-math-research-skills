@@ -5,6 +5,9 @@ The worker controls the worktree, so its index, config, attributes, exclude file
 refs and file times are not trusted:
 - The base is a full commit ID. Its objects are read through a new, empty git directory, and
   every commit and tree is checked against its own hash here.
+- The current commit must be the base, or at most MAX_COMMITS ordinary commits on top of it.
+  Merge commits and unfinished merges are refused: merging such a branch later could undo
+  other work without any file here looking changed.
 - Every file on disk is read and compared with the base. No filter, hook or other command
   from the worktree's git config runs.
 - The current commit and the index are compared with the base as well. They can only add
@@ -12,9 +15,17 @@ refs and file times are not trusted:
 - Only .gitignore files count as ignore rules, and a new or changed .gitignore is itself
   reported as a change.
 
-Not checked: files ignored by the .gitignore rules, uncommitted changes to the executable
-bit, and CRLF versus LF line endings (so a normal Windows checkout passes). Sparse checkouts,
-and files that git rewrites with a filter (such as Git LFS), look changed and are refused.
+Refused: submodules anywhere, sparse checkouts, repositories without a commit, unsafe names
+in trees or the index, files over MAX_FILE_BYTES, and trees or worktrees with over MAX_PATHS
+paths. Files that git rewrites with a filter (such as Git LFS) look changed.
+
+Not checked: files ignored by the .gitignore rules, and uncommitted changes to the executable
+bit. A UTF-8 text file without NUL may also differ from the base by having every line end in
+CRLF instead of LF (so a normal Windows checkout passes). Any other difference is a change.
+
+The check sees each file at one moment, so stop the worker first. A file that is swapped for
+a link, FIFO or other file while it is being opened is refused, but parent directories that
+are swapped during the check may not be noticed.
 """
 import hashlib
 import os
@@ -25,7 +36,9 @@ import tempfile
 from pathlib import Path
 
 GIT_TIMEOUT = 300
-MAX_SUBMODULE_DEPTH = 5
+MAX_COMMITS = 200
+MAX_FILE_BYTES = 256 * 1024 * 1024
+MAX_PATHS = 500_000
 LINK, GITLINK, TREE = "120000", "160000", "40000"
 
 
@@ -59,7 +72,34 @@ def _blob_id(algo: str, data: bytes) -> str:
 
 
 def _lf(data: bytes) -> bytes:
+    """Text with LF line ends, if it is UTF-8 text without NUL whose lines all end in CRLF; else unchanged."""
+    if b"\r\n" not in data or b"\0" in data or data.count(b"\n") != data.count(b"\r\n"):
+        return data
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
     return data.replace(b"\r\n", b"\n")
+
+
+def _mode(raw: bytes) -> str:
+    """The mode git uses for a tree entry: old trees may have 040000 or 100664."""
+    try:
+        value = int(raw, 8)
+    except ValueError:
+        raise WorktreeError(f"unknown file mode {raw!r}") from None
+    if stat.S_ISREG(value):
+        return "100755" if value & 0o100 else "100644"
+    return f"{value:o}"
+
+
+def _safe(path: str) -> str:
+    """The path, if it is a plain relative path that stays inside the worktree."""
+    parts = path.split("/")
+    if any(x in ("", ".", "..") or x.lower() == ".git" for x in parts) or (
+            os.name == "nt" and re.search(r"[\\:]", path)):
+        raise WorktreeError(f"unsafe path {path!r} in a tree or the index")
+    return path
 
 
 def _is_junction(path: str) -> bool:
@@ -73,8 +113,8 @@ def _is_junction(path: str) -> bool:
 class _Inspector:
     """Compares one worktree with one commit. Use inspect() below."""
 
-    def __init__(self, root: Path, base: str, scratch: Path, depth: int):
-        self.root, self.depth, self.scratch = root, depth, scratch
+    def __init__(self, root: Path, base: str, scratch: Path):
+        self.root = root
         top = self._ask("--show-toplevel")
         if not top or not os.path.samefile(top, root):
             raise WorktreeError(f"{root} is not the top level of a git worktree")
@@ -95,14 +135,17 @@ class _Inspector:
         info.mkdir(parents=True, exist_ok=True)
         (info / "alternates").write_bytes(os.fsencode(Path(objects).as_posix()) + b"\n")
         self._dirs: dict = {"": True}
+        if os.path.lexists(self._path("MERGE_HEAD", real=False)):
+            raise WorktreeError("the worktree has an unfinished merge; finish or abort it (merges are not supported)")
 
     def _ask(self, *args: str) -> str:
         """Ask the worktree's own git for a path or the current commit; this runs no hooks or filters."""
         out = os.fsdecode(_git(["rev-parse", *args], cwd=self.root, isolated=False))
         return out[:-1] if out.endswith("\n") else out
 
-    def _path(self, name: str) -> str:
-        return os.path.realpath(os.path.join(self.root, self._ask("--git-path", name)))
+    def _path(self, name: str, real: bool = True) -> str:
+        path = os.path.join(self.root, self._ask("--git-path", name))
+        return os.path.realpath(path) if real else path
 
     def _clean(self, args: list, **kw) -> bytes:
         """Run git with the new, empty git directory, so none of the worktree's config applies."""
@@ -125,14 +168,31 @@ class _Inspector:
             found[oid] = data
         return found
 
-    def tree(self, commit: str) -> dict:
-        """path -> (mode, object ID) for every file, link and submodule in the commit."""
-        m = re.match(rb"tree ([0-9a-f]+)\n", self._objects([commit], b"commit")[commit])
+    def _commit(self, commit: str) -> tuple:
+        """(tree ID, list of parent IDs)."""
+        m = re.match(rb"tree ([0-9a-f]+)\n((?:parent [0-9a-f]+\n)*)", self._objects([commit], b"commit")[commit])
         if not m:
             raise WorktreeError(f"commit {commit} has no tree")
+        return m.group(1).decode(), m.group(2).decode().split()[1::2]
+
+    def check_history(self) -> None:
+        """Refuse unless head is the base, or a short chain of ordinary commits on top of it."""
+        commit = self.head
+        for _ in range(MAX_COMMITS + 1):
+            if commit == self.base:
+                return
+            parents = self._commit(commit)[1]
+            if len(parents) != 1:
+                break
+            commit = parents[0]
+        raise WorktreeError(f"the current commit must be the base, or at most {MAX_COMMITS} ordinary commits "
+                            "on top of it (no merge commits); rebase onto the base and submit again")
+
+    def tree(self, commit: str) -> dict:
+        """path -> (mode, object ID) for every file and link in the commit."""
         size = len(commit) // 2
         files: dict = {}
-        level = [("", m.group(1).decode())]
+        level = [("", self._commit(commit)[0])]
         while level:
             trees = self._objects(list(dict.fromkeys(oid for _, oid in level)), b"tree")
             below = []
@@ -143,13 +203,15 @@ class _Inspector:
                     mode, _, name = data[pos:nul].partition(b" ")
                     child = data[nul + 1:nul + 1 + size].hex()
                     pos = nul + 1 + size
-                    if not name or name in (b".", b"..") or b"/" in name or name.lower() == b".git":
+                    if b"/" in name:
                         raise WorktreeError(f"unsafe name in tree {oid}")
-                    path = prefix + os.fsdecode(name)
-                    if mode.decode() == TREE:
+                    path = prefix + _safe(os.fsdecode(name))
+                    if _mode(mode) == TREE:
                         below.append((path + "/", child))
                     else:
-                        files[path] = (mode.decode(), child)
+                        files[path] = (_mode(mode), child)
+                    if len(files) + len(below) > MAX_PATHS:
+                        raise WorktreeError(f"commit {commit} has too many paths (over {MAX_PATHS})")
             level = below
         return files
 
@@ -163,7 +225,7 @@ class _Inspector:
             if item:
                 meta, _, name = item.partition(b"\t")
                 mode, oid, stage = meta.decode().split(" ")
-                entries[os.fsdecode(name)] = (mode, oid) if stage == "0" else ("unmerged", oid)
+                entries[_safe(os.fsdecode(name))] = (mode, oid) if stage == "0" else ("unmerged", oid)
         return entries
 
     # --- files on disk ---
@@ -185,10 +247,19 @@ class _Inspector:
             st = os.lstat(full)
             if stat.S_ISLNK(st.st_mode):
                 return "link", os.fsencode(os.readlink(full))
-            if stat.S_ISREG(st.st_mode):
-                with open(full, "rb") as f:
-                    return "file", f.read()
-            return "other", b""
+            if not stat.S_ISREG(st.st_mode):
+                return "other", b""
+            # If the file is swapped now, this must not follow a link or wait for a FIFO.
+            fd = os.open(full, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_NONBLOCK", 0))
+            with open(fd, "rb") as f:
+                now = os.fstat(fd)
+                if not stat.S_ISREG(now.st_mode) or (os.name != "nt" and not os.path.samestat(st, now)):
+                    raise WorktreeError(f"'{rel}' changed during the check; stop the worker and try again")
+                data = f.read(MAX_FILE_BYTES + 1) if now.st_size <= MAX_FILE_BYTES else None
+            if data is None or len(data) > MAX_FILE_BYTES:
+                raise WorktreeError(f"'{rel}' is too large to check (over {MAX_FILE_BYTES} bytes)")
+            return "file", data
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as exc:
@@ -202,8 +273,8 @@ class _Inspector:
         out = self._clean(["check-ignore", "--no-index", "-z", "--stdin"], data=data, allowed=(0, 1))
         return {os.fsdecode(p[2:]) for p in out.split(b"\0") if p}
 
-    def walk(self, tracked: set, submodules: set) -> set:
-        """Every file, link or special file on disk that is tracked or not ignored."""
+    def walk(self, tracked: set) -> set:
+        """Every file, link or special file on disk that is not ignored, or is in `tracked`."""
         found: set = set()
         level = [""]
         while level:
@@ -213,7 +284,7 @@ class _Inspector:
                     with os.scandir(os.path.join(self.root, folder)) as it:
                         for e in it:
                             rel = f"{folder}/{e.name}" if folder else e.name
-                            if rel == ".git" or rel in submodules:
+                            if rel == ".git":
                                 continue
                             entries.append((rel, e.is_dir(follow_symlinks=False) and not _is_junction(e.path)))
                 except OSError as exc:
@@ -226,27 +297,13 @@ class _Inspector:
                         level.append(rel)
                 elif rel not in ignored or rel in tracked or rel.rpartition("/")[2].lower() == ".gitignore":
                     found.add(rel)
+            if len(found) + len(level) > MAX_PATHS:
+                raise WorktreeError(f"the worktree has too many paths (over {MAX_PATHS})")
         return found
 
-    def _submodule_unchanged(self, rel: str, oid: str) -> bool:
-        if not self._real_dir(rel):
-            return False
-        path = self.root / rel
-        if not os.listdir(path):
-            return True  # not checked out
-        if self.depth >= MAX_SUBMODULE_DEPTH:
-            return False
-        try:
-            sub = inspect(path, oid, self.depth + 1)
-        except (WorktreeError, OSError):
-            return False
-        return sub.head == oid and not sub.changed
-
-    def same(self, entry: tuple, rel: str, found) -> bool:
+    def same(self, entry: tuple, found) -> bool:
         """Does the file on disk match this base entry? (Executable bits are not compared.)"""
         mode, oid = entry
-        if mode == GITLINK:
-            return self._submodule_unchanged(rel, oid)
         kind, data = found or ("missing", b"")
         if mode == LINK:
             # Git for Windows may check a link out as a text file.
@@ -254,44 +311,50 @@ class _Inspector:
         return kind == "file" and oid in (_blob_id(self.algo, data), _blob_id(self.algo, _lf(data)))
 
     def run(self) -> "Snapshot":
+        self.check_history()
         base = self.tree(self.base)
         head = base if self.head == self.base else self.tree(self.head)
         index = self.index()
+        links = sorted(p for entries in (base, head, index) for p, (mode, _) in entries.items() if mode == GITLINK)
+        if links:
+            raise WorktreeError(f"repositories with submodules are not supported (found '{links[0]}')")
         changed = {p for other in (head, index) for p in base.keys() | other.keys() if base.get(p) != other.get(p)}
-        tracked = base.keys() | head.keys() | index.keys()
-        submodules = {p for p, (mode, _) in base.items() if mode == GITLINK}
         digests: dict = {}
-        for rel in self.walk(set(tracked), submodules) | tracked:
-            found = None if rel in submodules else self.read(rel)
+        # The recorded files are those that git would keep: the index plus anything not ignored.
+        visible = self.walk(set(index)) | index.keys()
+        for rel in visible | base.keys() | head.keys():
+            found = self.read(rel)
             if rel in base:
-                if not self.same(base[rel], rel, found):
+                if not self.same(base[rel], found):
                     changed.add(rel)
             elif found is not None:
                 changed.add(rel)
-            if found is not None:
+            if found is not None and rel in visible:
                 digests[rel] = f"{found[0]}:{hashlib.sha256(_lf(found[1])).hexdigest()}"
-        return Snapshot(self.root, self.head, changed, digests, submodules)
+        return Snapshot(self.root, self.head, changed, digests)
 
 
 class Snapshot:
     """head: the current commit. changed: paths that differ from the base on disk, in the index or in head."""
 
-    def __init__(self, root: Path, head: str, changed: set, digests: dict, submodules: set):
-        self.root, self.head, self.changed = root, head, changed
-        self.digests, self.submodules = digests, submodules
+    def __init__(self, root: Path, head: str, changed: set, digests: dict):
+        self.root, self.head, self.changed, self.digests = root, head, changed, digests
+        self._ids: dict = {}
 
     def files(self, scope: str) -> list:
         return sorted(p for p in self.digests if p == scope or p.startswith(scope + "/"))
 
     def content_id(self, scope: str) -> str:
         """Hash of the name and content of every tracked or non-ignored file in scope."""
-        h = hashlib.sha256()
-        for path in self.files(scope):
-            h.update(os.fsencode(path) + b"\0" + self.digests[path].encode() + b"\n")
-        return "sha256:" + h.hexdigest()
+        if scope not in self._ids:
+            h = hashlib.sha256()
+            for path in self.files(scope):
+                h.update(os.fsencode(path) + b"\0" + self.digests[path].encode() + b"\n")
+            self._ids[scope] = "sha256:" + h.hexdigest()
+        return self._ids[scope]
 
 
-def inspect(worktree, base: str = "", depth: int = 0) -> Snapshot:
+def inspect(worktree, base: str = "") -> Snapshot:
     """Compare a worktree with the commit `base` (a full ID; default: its current commit)."""
     root = Path(worktree)
     if not root.is_dir():
@@ -299,6 +362,6 @@ def inspect(worktree, base: str = "", depth: int = 0) -> Snapshot:
     root = Path(os.path.realpath(root))
     try:
         with tempfile.TemporaryDirectory(prefix="guard-git-") as scratch:
-            return _Inspector(root, base.lower() if base else "", Path(scratch), depth).run()
-    except (OSError, ValueError) as exc:
-        raise WorktreeError(f"cannot inspect the worktree: {exc}") from None
+            return _Inspector(root, base.lower() if base else "", Path(scratch)).run()
+    except (OSError, ValueError, MemoryError, RecursionError) as exc:
+        raise WorktreeError(f"cannot inspect the worktree: {type(exc).__name__}: {exc}") from None

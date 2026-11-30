@@ -106,9 +106,9 @@ py -3 -I scripts/subagent_dispatch.py ready-batch --dag DAG.json --board task-bo
 # 2. Generate stripped packet per ready node (reuse frozen system prefix for cache hit)
 py -3 -I scripts/subagent_dispatch.py packet --dag DAG.json --node L1_entropy --session-id w-r1-L1 --budget-ledger budget.json --prefix-file prefix.txt --out packets/L1.json
 
-# Before launch, the coordinator creates each worktree from a commit that contains all merged dependencies,
-# and records its full starting commit ID as BASE (git rev-parse HEAD). Keep DAG.json, packets/ and the trace
-# outside the worktrees.
+# Before launch, the coordinator creates each worktree from a commit that contains all merged dependencies and
+# their audit reports, and records its full ID as BASE (git rev-parse HEAD). Workers must not merge other
+# branches or use submodules. Keep DAG.json, packets/ and the trace outside the worktrees.
 
 # 3. Launch subagents concurrently with packet.brief_prompt (each writes ONLY inside mutable_scope and returns result JSON)
 
@@ -118,7 +118,8 @@ py -3 -I scripts/subagent_dispatch.py merge-check --packet packets/L1.json --res
 
 # 4b. A proof stays unverified until a verifier/auditor node from another session returns
 #     "audit_verdicts": {"L1_entropy": "PASSED"} for those exact files; FAILED always re-opens it. If a dependency
-#     changes, or loses its audit, results that used it become stale.
+#     changes, or loses its audit, results that used it become stale. So does a result whose DAG node is edited
+#     (anything except priority and cost), so make a new packet after editing a node.
 
 # 5. If verifier or falsifier broke an assumption, cascade-reopen affected nodes immediately
 py -3 -I scripts/proof_trace.py invalidate --task MainTheorem --assumption "smooth boundary" --reason "counterexample on Lipschitz corner"

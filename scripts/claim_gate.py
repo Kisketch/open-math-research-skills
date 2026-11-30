@@ -10,7 +10,8 @@ An OS file lock on <board>.lock is held from read to write, so concurrent claims
 cannot both succeed or overwrite each other. The OS releases it if the process dies;
 the lock file itself is kept. Writers that bypass this script are not covered, and
 some network file systems do not support these locks.
-claim: asserts claimed_by is empty, then sets claimed_by + status=claimed
+claim: asserts claimed_by is empty and the status is not a closed one (such as done, proved
+  or abandoned; set it to unclaimed to run the entry again), then sets claimed_by + status=claimed
   via tmp-file + os.replace. On conflict, or if the lock stays busy for
   guard_lib.LOCK_TIMEOUT seconds: refuse with non-zero exit, board untouched.
 release: clears the claim only if the caller is the current claimer.
@@ -29,16 +30,6 @@ def _load_guard():
 
 
 guard = _load_guard()
-
-
-def load_board(path: Path) -> dict:
-    board = guard.read_object(path, "board")
-    entries = board.get("entries")
-    if not isinstance(entries, list) or not all(isinstance(e, dict) and guard.clean(e.get("id")) for e in entries):
-        raise guard.GuardError("the board needs a list of entries that each have an 'id'")
-    if len({e["id"] for e in entries}) != len(entries):
-        raise guard.GuardError("the board has a duplicate entry id")
-    return board
 
 
 def main() -> int:
@@ -62,7 +53,8 @@ def main() -> int:
 
 def update_board(board_path: Path, action: str, entry_id: str, claimer: str) -> int:
     """Read, check and write the board. The caller must hold the lock."""
-    board = load_board(board_path)
+    guard.load_board(board_path)  # refuses a board that cannot be read exactly
+    board = guard.read_object(board_path, "task board")
     entries = board["entries"]
     entry = next((e for e in entries if e.get("id") == entry_id), None)
     if entry is None:
@@ -72,6 +64,9 @@ def update_board(board_path: Path, action: str, entry_id: str, claimer: str) -> 
     if action == "claim":
         if current:
             print(f"[claim-gate] REFUSED: '{entry_id}' already claimed by '{current}'. Take the next entry.")
+            return 1
+        if guard.is_closed(entry):
+            print(f"[claim-gate] REFUSED: '{entry_id}' is closed (status: {entry['status']}). Take the next entry.")
             return 1
         entry["claimed_by"] = claimer
         entry["status"] = "claimed"

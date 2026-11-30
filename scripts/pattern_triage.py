@@ -194,7 +194,7 @@ def cmd_match(kv: dict) -> int:
     ppath = Path(kv["patterns"]) if kv.get("patterns") else DEFAULT_PATTERNS
     patterns = parse_patterns(ppath)
     failed = {x.strip() for x in kv.get("failed", "").split(",") if x.strip()}
-    top_n = max(1, int(kv.get("top", "3")))
+    top_n = guard.number(kv, "top", 3, minimum=1)
     prefer_cheap = not bool(kv.get("no-cheap-priority"))
     ranked = rank_patterns(patterns, blocker, failed, prefer_cheap)
     chosen = [r for r in ranked if not r["excluded"]][:top_n]
@@ -268,13 +268,6 @@ def cmd_scaffold(kv: dict) -> int:
     return 0
 
 
-def jaccard(a: str, b: str) -> float:
-    ta, tb = tokenize(a), tokenize(b)
-    if not ta or not tb:
-        return 0.0
-    return len(ta & tb) / len(ta | tb)
-
-
 def validate_scaffold(data: dict, require_audit: bool, max_overlap: float) -> list[str]:
     errors: list[str] = []
     if len(guard.clean(data.get("step_back_obstacle"))) < 15:
@@ -292,7 +285,7 @@ def validate_scaffold(data: dict, require_audit: bool, max_overlap: float) -> li
         return errors + ["routes must be a list of objects"]
     if len(routes) < 3:
         errors.append(f"Explore requires >=3 candidate routes, found {len(routes)}")
-    if not any(bool(r.get("unconventional")) or r.get("lane") == "bold" for r in routes):
+    if not any(r.get("unconventional") is True or r.get("lane") == "bold" for r in routes):
         errors.append("Explore requires >=1 unconventional or bold-lane route")
 
     seen_patterns: set[str] = set()
@@ -302,9 +295,9 @@ def validate_scaffold(data: dict, require_audit: bool, max_overlap: float) -> li
         pid = guard.clean(r.get("pattern_id"))
         if not pid:
             errors.append(f"{rid}: missing pattern_id")
-        elif pid in seen_patterns:
+        elif guard.text_key(pid) in seen_patterns:
             errors.append(f"{rid}: duplicate pattern_id '{pid}' — routes must be structurally orthogonal")
-        seen_patterns.add(pid)
+        seen_patterns.add(guard.text_key(pid))
         for field in ("core_idea", "blocking_lemma", "failure_mode", "falsification_test"):
             alt = "predicted_failure_mode" if field == "failure_mode" else field
             val = guard.clean(r.get(field) or r.get(alt))
@@ -316,7 +309,7 @@ def validate_scaffold(data: dict, require_audit: bool, max_overlap: float) -> li
 
     for i in range(len(ideas)):
         for j in range(i + 1, len(ideas)):
-            sim = jaccard(ideas[i][1], ideas[j][1])
+            sim = guard.overlap(ideas[i][1], ideas[j][1], STOPWORDS)
             if sim >= max_overlap:
                 errors.append(
                     f"routes {ideas[i][0]} and {ideas[j][0]} overlap too closely (jaccard={sim:.2f} >= {max_overlap})"

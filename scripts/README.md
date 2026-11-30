@@ -4,7 +4,7 @@ Run everything with `python -I` (isolated: never load workspace modules).
 
 | Script | Command | Exit codes |
 |---|---|---|
-| `claim_gate.py` | `python -I scripts/claim_gate.py <board.json> claim <id> <claimer>` · `... release <id> <claimer>` | 0 ok · 1 refused (already claimed / wrong holder / missing / lock busy) · 2 usage/board error |
+| `claim_gate.py` | `python -I scripts/claim_gate.py <board.json> claim <id> <claimer>` · `... release <id> <claimer>` | 0 ok · 1 refused (already claimed / closed / wrong holder / missing / lock busy) · 2 usage/board error |
 | `event_append.py` | `python -I scripts/event_append.py <events.jsonl> <enum> <actor> <ref> <summary> [--provenance P]` | 0 appended · 1 rejected (bad enum / synonym verb / lesson-less abandon) · 2 usage/error |
 | `budget_enforcer.py` | `init <ledger.json> --rounds R --tokens T --seconds S --cost C` · `consume <ledger.json> --rounds r ...` · `check <ledger.json>` | 0 within budget · 2 invalid action/option/amount/ledger, or `init` on an existing ledger · 3 at/over 90% (summarize+persist+queue) · 4 breached (hard stop) |
 | `label_gate.py` | `python -I scripts/label_gate.py <label> --evidence <dir> [--l4]` | 0 granted, or a known lower label · 1 downgraded (reason printed) · 2 unknown label or usage error |
@@ -18,16 +18,21 @@ Run everything with `python -I` (isolated: never load workspace modules).
 | `guard_lib.py`, `worktree_state.py` | shared code loaded by the scripts above; not commands | – |
 
 The shared code must stay in the same folder as the scripts. Except for `claim_gate.py`, which has no options,
-the scripts that use it refuse unknown, repeated or incomplete options. Write a value that starts with `--` as
+the scripts that use it refuse unknown, repeated, incomplete or empty options. Write a value that starts with `--` as
 `--name=VALUE`.
 
 Board format for `claim_gate.py` / `frontier.py`: `{"entries": [{id, status, claimed_by, ...}]}`.
+To run an entry with a closed status again, release any claim and set its status to `unclaimed`.
 `rg_scan.log` needs exactly one count line (`0 matches`, `N hits` or `total: N matches`). Each hit also
 needs its own `EXEMPT: <file>:<line> <reason>` line (relative path; reason: 10+ characters); anything else is
 refused. Logs must be UTF-8, so convert PowerShell's UTF-16 output first.
+`L1.log`, `L2_axioms.log`, `L3_fresh.log` and `L4.log` must each end with the line `exit code: 0`, which is the
+exit status of the command itself. Any other `exit code:` line must also be 0. For example:
+`lake build > L1.log 2>&1; echo "exit code: $?" >> L1.log` (not after a pipe such as `| tee`).
 Evidence dir for `label_gate.py`: `L1.log, L2_axioms.log, L3_fresh.log, rg_scan.log`
 (+ `L4.log` for `externally_verified`; non-empty `CERTIFICATE` + `RERUN.txt` for `verified_by_computation`).
-Tests: `python -I -m unittest discover -s tests -v` (needs `git` on PATH).
+Tests: `python -B -I -m unittest discover -s tests -v` (needs `git` on PATH; with `-I`, Python ignores
+`PYTHONDONTWRITEBYTECODE`, so use `-B` to avoid `.pyc` files).
 
 ## What these scripts do not check
 
@@ -37,13 +42,21 @@ Tests: `python -I -m unittest discover -s tests -v` (needs `git` on PATH).
   cannot change them: anyone who can edit those files can also change what the gates decide.
 - `WIN`, `DONE-SUCCESS` and `converged` are not audits. `subagent_dispatch.py` treats a proof as verified
   only after a verifier or auditor node passes that submission, from a session that never submitted that scope.
-- An audit covers the files recorded for that submission. `merge-check` compares the recorded files of every result
-  used. `ready-batch` and `packet` do this only with `--worktree`, and `proof_trace.py` and `auto_research.py`
-  never look at files. Each worktree must contain its dependencies' files unchanged, so a node must not edit
-  files in the scope of a result it uses.
+- A result covers the files in its scope and its DAG node as they were when it was submitted. `merge-check` compares
+  the files of every result used, of their audits, and of everything those used, so each worktree must contain all
+  of those files unchanged (audit reports too), and a node must not edit files in the scope of a result it uses.
+  `ready-batch` and `packet` compare files only with `--worktree`. `proof_trace.py` and `auto_research.py` check
+  neither the files nor the DAG. Results recorded with `proof_trace.py done` have neither hash.
 - `merge-check` does not see changes outside the worktree, files ignored by `.gitignore`, uncommitted changes to
-  the executable bit, or changes between CRLF and LF. It checks the worktree at one moment, so stop the worker
-  first, and merge only the reported commit plus the uncommitted changes that were checked.
+  the executable bit, or UTF-8 text files whose lines all changed from LF to CRLF. It compares the final state with
+  the base, so it does not see changes that were made and then undone in between. It checks each file at one moment,
+  so stop the worker first, and merge only the reported commit plus the uncommitted changes that were checked.
+- `worktree_state.py` refuses what it cannot check safely: submodules, merge commits or over 200 commits since the
+  base, unfinished merges, sparse checkouts, files over 256 MiB, and over 500,000 paths.
+- `label_gate.py` trusts the recorded exit codes. Its search for error text cannot find every failure, and it was
+  not tested with the output of a real Lean build.
+- If a hook's report cannot be read, or the hook times out, its usage is unknown and counts as 0. A probe whose
+  target is reworded counts as a new route.
 - The locks work only between programs that use these scripts. Some network file systems do not support them
   between computers.
 - Nothing has been tested on Windows or macOS.

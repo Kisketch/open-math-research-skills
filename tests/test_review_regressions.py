@@ -10,7 +10,6 @@ import subprocess
 import sys
 import time
 import unittest
-from pathlib import Path
 
 import test_gate_regressions as reg
 
@@ -147,17 +146,14 @@ class TestHiddenChanges(reg.DispatchBase):
             del os.environ["GIT_DIR"], os.environ["GIT_WORK_TREE"]
         self.assertEqual(r.returncode, 1, r.stdout)
 
-    def test_submodule_changes_are_found_even_if_hidden(self):
+    def test_checked_out_submodules_are_refused(self):
+        # Until the second review, unchanged submodules were accepted. Now none are supported.
         sub = self.tmp / "sub"
         subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(self.repo), str(sub)], check=True, timeout=60)
         self.git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", sub.as_uri(), "sm")
         self.save("submodule")
         dag = self.dag(self.NODES)
         pkt = self.packet(dag, "L1", "w")
-        self.assertEqual(self.merge(pkt, self.result("L1", "w", []), write=False).returncode, 0)
-        sm = self.repo / "sm"
-        subprocess.run(["git", "-C", str(sm), "config", "status.showUntrackedFiles", "no"], check=True, timeout=60)
-        (sm / "new").write_text("x", encoding="utf-8")
         r = self.merge(pkt, self.result("L1", "w", []), write=False)
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("'sm'", r.stdout)
@@ -660,7 +656,10 @@ class TestBoard(reg.DispatchBase):
                                                 "--format", "json"])
         self.assertIn("release", json.loads(r.stdout)["blocked"][0]["reason"])
         self.assertEqual(run_script("claim_gate.py", [board, "release", "A", "w"]).returncode, 0)
+        self.assertEqual(self.batch(dag, "--board", board), [])  # its status is still "done"
+        write_json(board, {"entries": [{"id": "A", "claimed_by": "", "status": "unclaimed"}]})
         self.assertEqual(self.batch(dag, "--board", board), ["A"])
+        self.assertEqual(run_script("claim_gate.py", [board, "claim", "A", "w"]).returncode, 0)
 
 
 class TestDualVerdict(reg.Base):
@@ -692,7 +691,7 @@ class TestDualVerdict(reg.Base):
         q = self.tmp / "q.jsonl"
         self.assertEqual(self.verdict({"session_id": "a"}, {"session_id": "b"}, "--producer-session", "--queue", q), 2)
         self.assertEqual(self.verdict({"session_id": "a"}, {"session_id": "b"}, "--producer-session"), 2)
-        self.assertEqual(self.verdict({"session_id": "a"}, {"session_id": "b"}, "--producer-session", ""), 3)
+        self.assertEqual(self.verdict({"session_id": "a"}, {"session_id": "b"}, "--producer-session", ""), 2)
 
 
 class TestScaffoldTypes(reg.Base):
@@ -875,17 +874,20 @@ class TestLabelEvidence(reg.LabelBase):
         (ev / name).write_bytes(data)
         return run_script("label_gate.py", ["machine_checked", "--evidence", ev]).returncode
 
+    def label_text(self, name, data):
+        return self.label(name, data + b"exit code: 0\n")
+
     def test_unreadable_logs_are_refused(self):
         err = "Foo.lean:3:4: error: unsolved goals\n"
         for enc in ("utf-16", "utf-16-le", "utf-16-be", "utf-32"):
             with self.subTest(enc):
-                self.assertEqual(self.label("L1.log", err.encode(enc)), 1)
-        self.assertEqual(self.label("L1.log", b"ok \xff\n"), 1)
-        self.assertEqual(self.label("L1.log", b"\xef\xbb\xbfBuild completed\r\n"), 0)
+                self.assertEqual(self.label("L1.log", (err + "exit code: 0\n").encode(enc)), 1)
+        self.assertEqual(self.label_text("L1.log", b"ok \xff\n"), 1)
+        self.assertEqual(self.label_text("L1.log", b"\xef\xbb\xbfBuild completed\r\n"), 0)
 
     def test_colour_codes_and_carriage_returns_do_not_hide_errors(self):
-        self.assertEqual(self.label("L1.log", b"\x1b[31merror:\x1b[0m build failed\n"), 1)
-        self.assertEqual(self.label("L1.log", b"[1/2] Building\rerror: unsolved goals\n"), 1)
+        self.assertEqual(self.label_text("L1.log", b"\x1b[31merror:\x1b[0m build failed\n"), 1)
+        self.assertEqual(self.label_text("L1.log", b"[1/2] Building\rerror: unsolved goals\n"), 1)
 
     def test_each_location_counts_once(self):
         first = "EXEMPT: src/a.lean:1 a documented reason\n"
@@ -897,11 +899,11 @@ class TestLabelEvidence(reg.LabelBase):
         self.assertEqual(self.grade("\u0660 matches\n"), 1)
 
     def test_incomplete_or_failed_audit_logs_are_refused(self):
-        self.assertEqual(self.label("L2_axioms.log", b"'t' depends on axioms: [propext,\n myCheat"), 1)
-        self.assertEqual(self.label("L2_axioms.log", b"'t' depends on axioms: [propext,\n Quot.sound]\n"), 0)
+        self.assertEqual(self.label_text("L2_axioms.log", b"'t' depends on axioms: [propext,\n myCheat\n"), 1)
+        self.assertEqual(self.label_text("L2_axioms.log", b"'t' depends on axioms: [propext,\n Quot.sound]\n"), 0)
         for text in (b"leanchecker --fresh: command not found\n",
                      b"'leanchecker --fresh' is not recognized as an internal or external command\n"):
-            self.assertEqual(self.label("L3_fresh.log", text), 1)
+            self.assertEqual(self.label_text("L3_fresh.log", text), 1)
 
     def test_option_is_not_taken_as_the_directory(self):
         r = run_script("label_gate.py", ["machine_checked", "--evidence", "--l4"])

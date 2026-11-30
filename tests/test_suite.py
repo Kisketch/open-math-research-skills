@@ -36,27 +36,27 @@ class TestGuardAndAutonomyScripts(unittest.TestCase):
     def test_label_gate_blocks_custom_axioms_errors_and_fake_fresh(self):
         ev = self.tmp / "ev"
         ev.mkdir()
-        (ev / "L1.log").write_text("Build completed successfully (0 errors)\n", encoding="utf-8")
-        (ev / "L2_axioms.log").write_text("'Main.thm' depends on axioms: [propext, Classical.choice]\n", encoding="utf-8")
-        (ev / "L3_fresh.log").write_text("lake env leanchecker --fresh Main: OK\n", encoding="utf-8")
+        (ev / "L1.log").write_text("Build completed successfully (0 errors)\nexit code: 0\n", encoding="utf-8")
+        (ev / "L2_axioms.log").write_text("'Main.thm' depends on axioms: [propext, Classical.choice]\nexit code: 0\n", encoding="utf-8")
+        (ev / "L3_fresh.log").write_text("lake env leanchecker --fresh Main: OK\nexit code: 0\n", encoding="utf-8")
         (ev / "rg_scan.log").write_text("0 matches\n", encoding="utf-8")
         ok = run_script("label_gate.py", ["machine_checked", "--evidence", str(ev)])
         self.assertEqual(ok.returncode, 0, ok.stdout)
 
         # Custom axiom without sorryAx must be downgraded.
-        (ev / "L2_axioms.log").write_text("'Main.thm' depends on axioms: [propext, my_custom_rh]\n", encoding="utf-8")
+        (ev / "L2_axioms.log").write_text("'Main.thm' depends on axioms: [propext, my_custom_rh]\nexit code: 0\n", encoding="utf-8")
         bad_ax = run_script("label_gate.py", ["machine_checked", "--evidence", str(ev)])
         self.assertEqual(bad_ax.returncode, 1, bad_ax.stdout)
 
         # Restore L2, break L1 with build error -> must downgrade.
-        (ev / "L2_axioms.log").write_text("'Main.thm' depends on axioms: [propext]\n", encoding="utf-8")
-        (ev / "L1.log").write_text("Main.lean:12:4: error: unknown identifier\n", encoding="utf-8")
+        (ev / "L2_axioms.log").write_text("'Main.thm' depends on axioms: [propext]\nexit code: 0\n", encoding="utf-8")
+        (ev / "L1.log").write_text("Main.lean:12:4: error: unknown identifier\nexit code: 0\n", encoding="utf-8")
         bad_l1 = run_script("label_gate.py", ["machine_checked", "--evidence", str(ev)])
         self.assertEqual(bad_l1.returncode, 1, bad_l1.stdout)
 
         # Restore L1, put negation trick in L3 -> must downgrade.
-        (ev / "L1.log").write_text("Build completed\n", encoding="utf-8")
-        (ev / "L3_fresh.log").write_text("WARNING: --fresh skipped in fast mode\n", encoding="utf-8")
+        (ev / "L1.log").write_text("Build completed\nexit code: 0\n", encoding="utf-8")
+        (ev / "L3_fresh.log").write_text("WARNING: --fresh skipped in fast mode\nexit code: 0\n", encoding="utf-8")
         bad_l3 = run_script("label_gate.py", ["machine_checked", "--evidence", str(ev)])
         self.assertEqual(bad_l3.returncode, 1, bad_l3.stdout)
 

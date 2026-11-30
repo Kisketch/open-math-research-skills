@@ -8,12 +8,15 @@ Enforces full-auto-spec.md §4.1(a), §4.4, §4.5(6), and §5:
   printable ASCII without spaces and are compared without case. They are self-reported; the
   gate only checks that they differ.
 - queue-add / queue-list / queue-resolve: append-only autopilot/escalation-queue.jsonl writer.
-  A queue with a damaged record is an error (exit 2), because skipping it could hide an entry.
+  A queue with a damaged record, a repeated entry, or an annotation that does not follow its
+  entry is an error (exit 2), because skipping it could hide an entry.
 - novelty-check: text-similarity screen against deadends.md & conjectures/bold/. It compares
-  single lines, paragraphs and table cells (the route column if there is one), never a whole
-  file; Chinese uses character bigrams. Containment counts only between texts of similar
-  length. An exact repeat always matches, however short, ignoring case, spacing and outer
-  punctuation. It can miss reworded routes, so "novel" never replaces a manual dead-end review.
+  headings, lines, paragraphs and table cells (the route column if there is one), never a
+  whole file; Chinese, Japanese and Korean use character pairs. Containment counts only
+  between texts of similar length. An exact repeat of one of these always matches, however
+  short, and so does one of the parts of a heading or line separated by ":", "|" or a dash.
+  Case, spacing, outer punctuation and Markdown marks are ignored. It can miss reworded
+  routes, so "novel" never replaces a manual dead-end review.
 
 Subcommands (run with python -I from suite root):
   dual-verdict  --subject S --trigger T1|...|T7|domain1..5 --ad1 A1.json [--ad2 A2.json]
@@ -33,7 +36,6 @@ import importlib.util
 import json
 import re
 import sys
-import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -86,11 +88,18 @@ def append_jsonl(path: Path, rec: dict) -> None:
 
 def read_jsonl(path: Path) -> list[dict]:
     recs = guard.read_records(path, f"queue {path}")
+    seen: set[str] = set()
     for i, r in enumerate(recs, 1):
-        if not guard.clean(r.get("entry_id")) or (r.get("type") != "annotation" and not (
-                all(isinstance(r.get(k), str) for k in ("tier", "status", "source", "required_human_action"))
-                and isinstance(r.get("decision"), dict))):
-            raise guard.GuardError(f"queue {path}: record {i} has a missing or wrongly typed field")
+        eid = r.get("entry_id")
+        if r.get("type") == "annotation":
+            ok = guard.clean(eid) and eid in seen and guard.clean(r.get("status")) and isinstance(r.get("note", ""), str)
+        else:
+            ok = (guard.clean(eid) and eid not in seen and isinstance(r.get("decision"), dict) and all(
+                isinstance(r.get(k), str) for k in ("tier", "status", "source", "required_human_action")))
+        if not ok:
+            raise guard.GuardError(f"queue {path}: record {i} is out of order or repeated, or has a missing or "
+                                   "wrongly typed field")
+        seen.add(eid)
     return recs
 
 
@@ -313,20 +322,9 @@ ROUTE_HEADERS = {"route", "routes", "approach", "路线", "失败路线"}
 ROUTE_WORDS, REASON_WORDS = ("route", "approach", "路线"), ("reason", "why", "cause", "原因", "理由", "步骤")
 
 
-def tokenize(text: str) -> list[str]:
-    """Latin words plus Chinese character bigrams (Chinese text has no spaces)."""
-    out: list[str] = []
-    for tok in re.findall(r"[a-z0-9_]+|[\u3400-\u9fff]+", text.lower()):
-        if tok[0] >= "\u3400":
-            out.extend(tok[i:i + 2] for i in range(len(tok) - 1))
-        elif tok not in STOPWORDS and len(tok) > 1:
-            out.append(tok)
-    return out
-
-
 def similarity(a: str, b: str) -> float:
     """Max of Jaccard and containment; containment needs enough tokens and similar lengths."""
-    sa, sb = set(tokenize(a)), set(tokenize(b))
+    sa, sb = guard.tokens(a, STOPWORDS), guard.tokens(b, STOPWORDS)
     if not sa or not sb:
         return 0.0
     common = len(sa & sb)
@@ -339,16 +337,18 @@ def similarity(a: str, b: str) -> float:
     return score
 
 
-def exact_key(text: str) -> str:
-    """Text without case, spacing, list markers or outer punctuation, for finding exact repeats."""
-    t = unicodedata.normalize("NFKC", text).casefold()
-    t = re.sub(r"^\s*(?:[-*+•]|\d+[.)、])\s+", "", t)
-    t = re.sub(r"\s+", "", t)
-    return re.sub(r"^[*_`~'\"“”‘’.,;:!?。,;:!?、]+|[*_`~'\"“”‘’.,;:!?。,;:!?、]+$", "", t)
+DIVIDER = re.compile(r"\s*:?-+:?\s*")
 
 
 def _cells(line: str) -> list[str]:
-    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+    """Table cells, with or without outer pipes."""
+    parts = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip())]
+    return parts[1 if parts[0] == "" else 0:-1 if parts[-1] == "" else None]
+
+
+def _is_divider(line: str) -> bool:
+    cells = _cells(line) if "|" in line else []
+    return bool(cells) and all(DIVIDER.fullmatch(c) for c in cells)
 
 
 def _route_column(heads: list[str]) -> int | None:
@@ -360,10 +360,10 @@ def _route_column(heads: list[str]) -> int | None:
 
 
 def text_entries(text: str, name: str) -> list[tuple[str, str]]:
-    """(source, text) for each line, paragraph and table cell, plus table cells of any length.
+    """(source, text) for each heading, line, paragraph and table cell, and for parts of lines.
 
-    closest_entry() uses text shorter than MIN_TEXT only for exact repeats. In a table with a
-    route column, the other cells are also marked as exact-only by a NUL prefix.
+    closest_entry() uses text shorter than MIN_TEXT only for exact repeats. Parts of lines,
+    and cells outside a table's route column, are marked as exact-only by a NUL prefix.
     """
     lines = text.replace("\r\n", "\n").split("\n")
     out: list[tuple[str, str]] = []
@@ -379,32 +379,40 @@ def text_entries(text: str, name: str) -> list[tuple[str, str]]:
 
     for idx, raw in enumerate(lines, 1):
         s = raw.strip()
-        if not (s.startswith("|") and s.endswith("|") and len(s) > 1):
-            in_table, route_col = False, None
-            if not s or s.startswith("#"):
-                end_paragraph()
-                continue
-            if not paragraph or re.match(r"(?:[-*+•]|\d+[.)、])\s", s):
-                end_paragraph()
-                start = idx
-            paragraph.append(s)
-            out.append((f"{name}:L{idx}", s))
+        src = f"{name}:L{idx}"
+        following = lines[idx] if idx < len(lines) else ""
+        if _is_divider(s):
             continue
-        end_paragraph()
-        cells = _cells(s)
-        if cells and all(re.fullmatch(r":?-+:?", c) for c in cells):
+        outer = s.startswith("|") and s.endswith("|") and len(s) > 1
+        if not in_table and "|" in s and _is_divider(following):
+            end_paragraph()
+            in_table, route_col = True, _route_column(_cells(s))
             continue
-        following = lines[idx].strip() if idx < len(lines) else ""
-        if not in_table:
+        if outer or (in_table and "|" in s):
+            end_paragraph()
             in_table = True
-            heads = _cells(following) if following.startswith("|") else []
-            if heads and all(re.fullmatch(r":?-+:?", c) for c in heads):
-                route_col = _route_column(cells)
-                continue
-        for i, c in enumerate(cells):
-            if c:
-                use = route_col is None or route_col >= len(cells) or i == route_col
-                out.append((f"{name}:L{idx}", c if use else "\0" + c))
+            cells = _cells(s)
+            for i, c in enumerate(cells):
+                if c:
+                    use = route_col is None or route_col >= len(cells) or i == route_col
+                    out.append((src, c if use else "\0" + c))
+            continue
+        in_table, route_col = False, None
+        if not s:
+            end_paragraph()
+            continue
+        out.append((src, s))
+        parts = re.split(r"\s*[:：|]\s*|\s+-+\s+|\s*[–—]+\s*", s)
+        # A heading such as "D3: route" records the route after a label, so keep the rest whole too.
+        out.extend((src, "\0" + p) for p in {*parts, *re.split(r"[:：–—]|\s-\s", s, maxsplit=1)[1:]}
+                   if p and p != s)
+        if s.startswith("#"):
+            end_paragraph()
+            continue
+        if not paragraph or re.match(r"(?:[-*+•>]|\d+[.)、])\s", s):
+            end_paragraph()
+            start = idx
+        paragraph.append(s)
     end_paragraph()
     return out
 
@@ -429,11 +437,11 @@ def collect_corpus(deadends_path: str, quarantine_dir: str) -> list[tuple[str, s
 
 def closest_entry(text: str, corpus: list[tuple[str, str]]) -> tuple[float, str]:
     best_sim, best_src = 0.0, ""
-    key = exact_key(text)
+    key = guard.exact_key(text)
     for src, ref in corpus:
         exact_only = ref.startswith("\0")
         ref = ref.lstrip("\0")
-        if key and exact_key(ref) == key:
+        if key and guard.exact_key(ref) == key:
             return 1.0, src
         if exact_only or len(ref) < MIN_TEXT:
             continue

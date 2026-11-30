@@ -48,9 +48,9 @@ class LabelBase(Base):
     def evidence(self, scan: str) -> Path:
         ev = self.tmp / "ev"
         ev.mkdir(exist_ok=True)
-        (ev / "L1.log").write_text("Build completed\n", encoding="utf-8")
-        (ev / "L2_axioms.log").write_text("'T' depends on axioms: [propext]\n", encoding="utf-8")
-        (ev / "L3_fresh.log").write_text("leanchecker --fresh Main: OK\n", encoding="utf-8")
+        (ev / "L1.log").write_text("Build completed\nexit code: 0\n", encoding="utf-8")
+        (ev / "L2_axioms.log").write_text("'T' depends on axioms: [propext]\nexit code: 0\n", encoding="utf-8")
+        (ev / "L3_fresh.log").write_text("leanchecker --fresh Main: OK\nexit code: 0\n", encoding="utf-8")
         (ev / "rg_scan.log").write_text(scan, encoding="utf-8")
         return ev
 

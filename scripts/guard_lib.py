@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """guard_lib.py — code shared by the guard scripts. It is not a command.
 
-- Strict input: JSON, text fields, session IDs and command-line options. Anything that
-  cannot be read exactly raises GuardError, and the caller must refuse it.
+- Strict input: JSON (a repeated key is an error), text fields, session IDs, task boards and
+  command-line options (an empty value is an error). Anything that cannot be read exactly
+  raises GuardError, and the caller must refuse it.
+- Text comparison for any writing system, used to find repeated ideas and lessons.
 - JSON Lines files: records end only at "\\n", a damaged record stops every reader, and
   writers hold an OS lock on the file while they check it and append to it.
 - Trace state: the one definition of "done", "stale" and "verified" that
@@ -11,6 +13,7 @@
 
 `python -I` keeps scripts/ off sys.path, so each script loads this file by path.
 """
+import hashlib
 import json
 import math
 import os
@@ -18,6 +21,7 @@ import re
 import sys
 import tempfile
 import time
+import traceback
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
@@ -30,6 +34,8 @@ else:
 LOCK_TIMEOUT = 30.0
 CAPS = ("rounds", "tokens", "seconds", "cost")
 OUTCOMES = ("success", "failure", "partial")
+CLOSED_BOARD_STATUSES = {"done", "proved", "verified", "machine_checked",
+                         "externally_verified", "abandoned", "unresolved"}
 TRACE_EVENTS = ("trace_start", "trace_step", "trace_done", "trace_skip", "trace_invalidate", "trace_audit")
 
 
@@ -44,8 +50,13 @@ class LockBusy(GuardError):
 # --- Strict input ---------------------------------------------------------
 
 def clean(value) -> str:
-    """Stripped text, or "" if the value is not text (so null never becomes "None")."""
-    return value.strip() if isinstance(value, str) else ""
+    """Stripped text, or "" if the value is not text or has no visible character.
+
+    So null never becomes "None", and invisible characters never count as an answer.
+    """
+    if not isinstance(value, str) or all(unicodedata.category(c)[0] in "CZ" for c in value):
+        return ""
+    return value.strip()
 
 
 def is_amount(value) -> bool:
@@ -65,9 +76,16 @@ def decode(data: bytes, what: str) -> str:
         raise GuardError(f"{what} is not valid UTF-8") from None
 
 
+def _unique_keys(pairs: list) -> dict:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("the same key is given more than once")
+    return out
+
+
 def parse_json(text: str, what: str):
     try:
-        return json.loads(text)
+        return json.loads(text, object_pairs_hook=_unique_keys)
     except (ValueError, RecursionError) as exc:
         raise GuardError(f"{what} is not valid JSON: {str(exc)[:160]}") from None
 
@@ -97,12 +115,68 @@ def session_key(value: str) -> str:
 
 
 def text_key(value) -> str:
-    """Key for matching names that differ only in case, width or surrounding spaces."""
-    return unicodedata.normalize("NFKC", str(value)).strip().casefold()
+    """Key for matching names that differ only in case, width, invisible characters or outer spaces."""
+    text = unicodedata.normalize("NFKC", str(value))
+    return "".join(c for c in text if unicodedata.category(c) != "Cf").strip().casefold()
+
+
+_MARKS = "*_`~'\"“”‘’.,;:!?。，；：！？、"
+
+
+def exact_key(text: str) -> str:
+    """Text without case, spacing, outer punctuation, or Markdown list, quote and heading marks."""
+    t = text_key(text)
+    marker = re.compile(r"^(?:[-*+•]\s|\d+[.)、]\s|\[[ x]\]|>|#+\s)\s*")
+    while marker.match(t):
+        t = marker.sub("", t, count=1)
+    return re.sub(r"\s+", "", re.sub(r"\s#+$", "", t)).strip(_MARKS)
+
+
+# Kana, Han and Hangul are written without (reliable) spaces, so they are split into pairs.
+_PAIRED = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\U00020000-\U0003ffff"
+
+
+def tokens(text: str, stopwords=frozenset()) -> set:
+    """Words, plus character pairs for Chinese, Japanese and Korean."""
+    out: set = set()
+    for run in re.findall(f"[{_PAIRED}]+|[^\\W{_PAIRED}]+", text_key(text)):
+        if re.match(f"[{_PAIRED}]", run):
+            out.update(run[i:i + 2] for i in range(max(1, len(run) - 1)))
+        elif len(run) > 1 and run not in stopwords:
+            out.add(run)
+    return out
+
+
+def overlap(a: str, b: str, stopwords=frozenset()) -> float:
+    """Jaccard similarity of two texts; 1.0 if they are the same text, even without any words."""
+    if exact_key(a) and exact_key(a) == exact_key(b):
+        return 1.0
+    ta, tb = tokens(a, stopwords), tokens(b, stopwords)
+    return len(ta & tb) / len(ta | tb) if ta and tb else 0.0
+
+
+def load_board(path) -> list:
+    """The entries of a task board. A board that cannot be read exactly is an error."""
+    entries = read_object(path, "task board").get("entries")
+    if not isinstance(entries, list):
+        raise GuardError("the task board needs an 'entries' list")
+    seen: set = set()
+    for i, e in enumerate(entries, 1):
+        if (not isinstance(e, dict) or not clean(e.get("id")) or e["id"] in seen
+                or not all(e.get(k) is None or isinstance(e[k], str) for k in ("claimed_by", "status"))):
+            raise GuardError(f"task board entry {i} has a missing, duplicate or wrongly typed "
+                             "'id', 'claimed_by' or 'status'")
+        seen.add(e["id"])
+    return entries
+
+
+def is_closed(entry: dict) -> bool:
+    return clean(entry.get("status")).lower() in CLOSED_BOARD_STATUSES
 
 
 def parse_options(args: list, names: set, flags: set = frozenset()) -> dict:
-    """Parse --name VALUE, --name=VALUE and --flag. Anything else is an error.
+    """Parse --name VALUE, --name=VALUE and --flag. Anything else is an error, even an empty value
+    (an unset shell variable must not turn a check off).
 
     A value that starts with "--" must be written as --name=VALUE, so a missing value
     cannot take the next option as its value.
@@ -126,6 +200,8 @@ def parse_options(args: list, names: set, flags: set = frozenset()) -> dict:
                 raise GuardError(f"--{name} needs a value")
             value = args[i]
             i += 1
+        if not clean(value):
+            raise GuardError(f"--{name} must not be empty")
         out[name] = value
     return out
 
@@ -145,11 +221,17 @@ def number(options: dict, name: str, default, kind=int, minimum=0):
 
 
 def run_main(main, tag: str) -> None:
-    """Run a script's main(); refused input prints one line and exits 2."""
+    """Run a script's main(). Refused input and unexpected errors print one line and exit 2."""
+    for stream in (sys.stdout, sys.stderr):  # printing a strange file name must not fail
+        stream.reconfigure(errors="backslashreplace")
     try:
         code = main()
     except GuardError as exc:
         print(f"[{tag}] {exc}")
+        code = 2
+    except Exception as exc:
+        where = traceback.extract_tb(exc.__traceback__)[-1]
+        print(f"[{tag}] unexpected {type(exc).__name__}: {exc} ({Path(where.filename).name}:{where.lineno})")
         code = 2
     sys.exit(code)
 
@@ -172,20 +254,42 @@ def _try_lock(fd: int) -> bool:
         return False
 
 
+def _is_current(path: Path, fd: int) -> bool:
+    """Is this still the file at `path`? (Windows does not allow replacing a file that is open like this.)"""
+    if os.name == "nt":
+        return True
+    try:
+        return os.path.samestat(os.stat(path), os.fstat(fd))
+    except FileNotFoundError:
+        return False
+
+
 @contextmanager
 def locked(path: Path):
     """Open `path` (creating it) and yield the raw file while holding an OS lock on it.
 
-    The OS releases the lock if the process dies. Programs that do not use this
-    function are not stopped, and some network file systems do not support these locks.
+    If the file was replaced while waiting (as editors do), the new file is opened and
+    locked instead. The OS releases the lock if the process dies. Programs that do not use
+    this function are not stopped, and some network file systems do not support these locks.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a+b", buffering=0) as fh:
-        deadline = time.monotonic() + LOCK_TIMEOUT
-        while not _try_lock(fh.fileno()):
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    while True:
+        fh = open(path, "a+b", buffering=0)
+        try:
+            while not _try_lock(fh.fileno()):
+                if time.monotonic() >= deadline:
+                    raise LockBusy(f"REFUSED: {path} stayed locked for {LOCK_TIMEOUT:.0f}s; nothing was changed")
+                time.sleep(0.02)
+            if _is_current(path, fh.fileno()):
+                break
             if time.monotonic() >= deadline:
-                raise LockBusy(f"REFUSED: {path} stayed locked for {LOCK_TIMEOUT:.0f}s; nothing was changed")
-            time.sleep(0.02)
+                raise LockBusy(f"REFUSED: {path} kept being replaced for {LOCK_TIMEOUT:.0f}s; nothing was changed")
+        except BaseException:
+            fh.close()
+            raise
+        fh.close()  # this also releases the lock
+    with fh:
         try:
             yield fh
         finally:
@@ -202,13 +306,15 @@ def lock_beside(path: Path):
 
 
 def write_atomic(path: Path, obj) -> None:
-    """Replace a JSON file in one step, following symlinks to the real file."""
+    """Replace a JSON file in one step, keeping its permissions and following symlinks."""
     real = os.path.realpath(path)
     data = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8", "backslashreplace")
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
+        if os.path.exists(real):
+            os.chmod(tmp, os.stat(real).st_mode & 0o7777)
         os.replace(tmp, real)
     except BaseException:
         try:
@@ -308,7 +414,7 @@ def check_trace(recs: list) -> list:
               and ids(r.get("verified_deps", []), list) and ids(r.get("audited", []), list)
               and all(isinstance(r.get(k, ""), str) for k in
                       ("done_id", "session_id", "lesson", "reason", "assumption", "because", "role",
-                       "auditor_node", "auditor_session", "auditor_done_id"))
+                       "auditor_node", "auditor_session", "auditor_done_id", "node_hash"))
               and isinstance(r.get("round", "-"), (str, int)) and isinstance(r.get("content", {}), dict))
         if not ok:
             raise GuardError(f"trace record {i} has a missing, unknown or wrongly typed field "
@@ -325,15 +431,17 @@ def append_trace(path, recs: list) -> None:
 
 
 def scope_states(task: str, recs: list, changed: frozenset = frozenset()) -> dict:
-    """scope -> {state, done (its last submission), verified, producers}, in order of first appearance.
+    """scope -> {state, done (its last submission), version, verified, producers}, by first appearance.
 
     states: UNFINISHED, DONE-SUCCESS, STALE, FAILED, PARTIAL or SKIPPED.
+    - Every submission has its own version: its done_id, or else a hash of the record and how
+      many times this scope has been submitted. So redoing a scope always changes its version.
     - DONE-SUCCESS becomes STALE when a dependency it used is no longer current in exactly
       that version, when a dependency it used as verified no longer is, or when the caller
-      lists the scope in `changed` (its files differ from the submission).
+      lists the scope in `changed` (its files or its DAG node differ from the submission).
     - verified: DONE-SUCCESS, with a PASSED audit of exactly this submission. The audit must
-      come from a session that never submitted this scope, and the audit's own submission and
-      its other dependencies must still be current.
+      come from a session that never submitted this scope. The audit's own submission must be
+      the same one and must not be in `changed`, and its other dependencies must be current.
     - A FAILED audit of the current submission re-opens the scope, whatever came before it.
     """
     states: dict = {}
@@ -342,7 +450,8 @@ def scope_states(task: str, recs: list, changed: frozenset = frozenset()) -> dic
         if r["task"] != task:
             continue
         scope, event = r["scope"], r["event"]
-        s = states.setdefault(scope, {"state": "UNFINISHED", "done": None, "verified": False, "producers": set()})
+        s = states.setdefault(scope, {"state": "UNFINISHED", "done": None, "version": "", "verified": False,
+                                      "producers": set(), "count": 0, "auditors": set()})
         if event == "trace_audit":
             done = s["done"]
             if s["state"] != "DONE-SUCCESS" or not done.get("done_id") or r.get("done_id") != done["done_id"]:
@@ -353,6 +462,7 @@ def scope_states(task: str, recs: list, changed: frozenset = frozenset()) -> dic
             elif (valid_session(done.get("session_id")) and valid_session(auditor)
                   and session_key(auditor) not in s["producers"]):
                 facts.append((scope, done, r))
+                s["auditors"].add(r.get("auditor_node"))
             continue
         s["done"] = None
         if event in ("trace_start", "trace_step"):
@@ -362,26 +472,30 @@ def scope_states(task: str, recs: list, changed: frozenset = frozenset()) -> dic
         elif event == "trace_skip":
             s["state"] = "SKIPPED"
         else:
+            s["count"] += 1
             s["state"] = {"success": "DONE-SUCCESS", "partial": "PARTIAL", "failure": "FAILED"}[r["outcome"]]
             if valid_session(r.get("session_id")):
                 s["producers"].add(session_key(r["session_id"]))
             if s["state"] == "DONE-SUCCESS":
                 s["done"] = r
+                digest = hashlib.sha256(json.dumps(r, sort_keys=True).encode("ascii")).hexdigest()
+                s["version"] = r.get("done_id") or f"rec-{digest[:32]}-{s['count']}"
                 facts.append((scope, r, None))
 
     current: set = set()
     verified: set = set()
 
     def up_to_date(done: dict, ignore=()) -> bool:
-        return (all(d in ignore or (d in current and states[d]["done"].get("done_id", "") == version)
+        return (all(d in ignore or (d in current and states[d]["version"] == version)
                     for d, version in done.get("dep_done_ids", {}).items())
                 and all(d in ignore or d in verified for d in done.get("verified_deps", [])))
 
     def holds(scope: str, audit) -> bool:
         if audit is None:
             return scope not in changed and up_to_date(states[scope]["done"])
-        done = states.get(audit.get("auditor_node"), {}).get("done")
-        return (scope in current and done is not None and bool(done.get("done_id"))
+        auditor = audit.get("auditor_node")
+        done = states.get(auditor, {}).get("done")
+        return (scope in current and auditor not in changed and done is not None and bool(done.get("done_id"))
                 and done["done_id"] == audit.get("auditor_done_id")
                 and up_to_date(done, done.get("audited", [])))
 
@@ -431,7 +545,7 @@ def charge_ledger(path, amounts: dict) -> dict:
     with lock_beside(Path(path)):
         ledger = load_ledger(path)
         for k, value in amounts.items():
-            ledger["used"][k] = round(ledger["used"][k] + value, 6)
+            ledger["used"][k] += value  # not rounded, or many small amounts would be lost
         check_ledger(ledger, f"budget ledger {path} after this update")
         write_atomic(Path(path), ledger)
     return ledger

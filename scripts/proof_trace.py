@@ -21,8 +21,10 @@ Rules: done requires --evidence; failure/partial require --lesson (>=10 chars);
 skip/invalidate require --reason (>=10 chars); --assumption requires --because.
 A success becomes STALE when a result it used changes (see scope_states in guard_lib.py);
 STALE is a gap. Every command refuses an archive with a damaged record (exit 2) instead of
-skipping the record. Writers lock the archive. Results recorded with `done` have no version,
-session or file hash, so subagent_dispatch.py never treats them as audited.
+skipping the record. Writers lock the archive. --task and --scope are used exactly as given,
+without surrounding spaces, and invalidate refuses a scope or assumption that is not in the
+archive. A result recorded with `done` gets a new version each time, but has no session or file
+hash, so subagent_dispatch.py never treats it as audited.
 A verification run without a closed trace is treated as not run.
 """
 import importlib.util
@@ -44,8 +46,15 @@ guard = _load_guard()
 OUTCOMES = guard.OUTCOMES
 KINDS = ("acceptance", "probe", "retry", "tier", "bold-probe")
 DEFAULT_TRACE = "verification/proof_traces.jsonl"
-OPTIONS = {"task", "scope", "round", "kind", "detail", "assumption", "because", "would-change-if", "outcome",
-           "evidence", "lesson", "reason", "considered", "acceptance", "format", "trace"}
+OPTIONS = {
+    "start": {"task", "scope", "round", "kind", "detail", "trace"},
+    "step": {"task", "scope", "round", "detail", "assumption", "because", "would-change-if", "trace"},
+    "done": {"task", "scope", "round", "outcome", "evidence", "lesson", "detail", "trace"},
+    "skip": {"task", "scope", "round", "reason", "considered", "trace"},
+    "invalidate": {"task", "scope", "assumption", "reason", "round", "trace"},
+    "report": {"task", "acceptance", "format", "trace"},
+    "gaps": {"task", "acceptance", "format", "trace"},
+}
 
 
 def now() -> str:
@@ -185,31 +194,30 @@ def cmd_invalidate(task: str, trace_path: Path, kv: dict) -> int:
     target_assumption = kv.get("assumption", "")
     if not target_scope and not target_assumption:
         return err("invalidate requires --scope S or --assumption A.")
-    round_ = kv.get("round", "-")
     scopes_to_reopen: list[str] = []
-    if target_scope:
-        scopes_to_reopen.append(target_scope)
-    if target_assumption:
-        recs = guard.load_trace(trace_path)
-        needle = target_assumption.strip().lower()
+    new: list[dict] = []
+
+    def add_records(recs: list) -> None:
+        """Runs while the archive is locked, so it sees the latest records."""
+        guard.check_trace(recs)
         states = scope_states(task, recs)
-        for s, st in states.items():
-            if any(needle in a.get("assumption", "").lower() for a in st.get("assumptions", [])):
-                if s not in scopes_to_reopen:
-                    scopes_to_reopen.append(s)
-    if not scopes_to_reopen:
-        print(f"[proof-trace] WARN: no scopes matched assumption '{target_assumption}' for task '{task}'.")
-        return 0
-    new = []
-    for s in scopes_to_reopen:
-        rec = {
-            "ts": now(), "task": task, "scope": s, "round": round_,
-            "event": "trace_invalidate", "reason": reason,
-        }
-        if target_assumption:
-            rec["assumption"] = target_assumption
-        new.append(rec)
-    guard.append_trace(trace_path, new)
+        if target_scope and target_scope not in states:
+            raise guard.GuardError(f"task '{task}' has no scope '{target_scope}'; nothing was invalidated")
+        needle = target_assumption.strip().lower()
+        matches = [s for s, st in states.items() if needle
+                   and any(needle in a.get("assumption", "").lower() for a in st["assumptions"])]
+        if target_assumption and not matches:
+            raise guard.GuardError(f"task '{task}' has no scope with the assumption '{target_assumption}'; "
+                                   "nothing was invalidated")
+        scopes_to_reopen.extend(dict.fromkeys(([target_scope] if target_scope else []) + matches))
+        for s in scopes_to_reopen:
+            rec = {"ts": now(), "task": task, "scope": s, "round": kv.get("round", "-"),
+                   "event": "trace_invalidate", "reason": reason}
+            if target_assumption:
+                rec["assumption"] = target_assumption
+            new.append(rec)
+
+    guard.append_records(trace_path, new, f"trace {trace_path}", add_records)
     print(f"[proof-trace] OK: invalidated {len(scopes_to_reopen)} scope(s): {', '.join(scopes_to_reopen)}.")
     return 0
 
@@ -220,10 +228,13 @@ def main() -> int:
         print(__doc__)
         return 2
     action = sys.argv[1]
-    kv = guard.parse_options(sys.argv[2:], OPTIONS)
+    kv = guard.parse_options(sys.argv[2:], OPTIONS[action])
     task = kv.get("task", "")
     if not task:
         return err("missing --task T (traces are per task-entry).")
+    for name in ("task", "scope"):
+        if kv.get(name, "") != kv.get(name, "").strip():
+            raise guard.GuardError(f"--{name} must not have surrounding spaces")
     trace_path = Path(kv.get("trace", DEFAULT_TRACE))
 
     if action in ("report", "gaps"):
