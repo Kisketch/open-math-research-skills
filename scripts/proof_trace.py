@@ -120,10 +120,7 @@ def scope_states(task: str, recs: list) -> dict:
             state = "UNFINISHED"
         elif ev == "trace_step":
             # A step logged after a previous close means the scope was re-opened.
-            if lo in ("success", "partial", "failure") and st["outcomes"]:
-                state = "UNFINISHED" if not st["outcomes"] else _map_outcome(lo)
-            else:
-                state = "UNFINISHED"
+            state = "UNFINISHED"
         elif lo == "success":
             state = "DONE-SUCCESS"
         elif lo == "partial":
@@ -136,10 +133,6 @@ def scope_states(task: str, recs: list) -> dict:
             state = "UNFINISHED"
         result[s] = {"state": state, **st}
     return result
-
-
-def _map_outcome(outcome: str) -> str:
-    return {"success": "DONE-SUCCESS", "partial": "PARTIAL", "failure": "FAILED"}.get(outcome, "UNFINISHED")
 
 
 def load_acceptance(path_str: str):

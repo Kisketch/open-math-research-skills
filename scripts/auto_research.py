@@ -26,10 +26,21 @@ Subcommands (run with python -I from the suite root):
 Exit codes:
   decide: 0=chosen, 3=parked, 2=error
   run:    0=converged or rounds exhausted (dry/partial), 3=parked, 4=budget/no-progress stop, 2=error
+
+Safety notes:
+- --execute runs the given command with the caller's permissions; there is no sandbox.
+- A nonzero hook exit code is always a failure, whatever status the hook reports.
+- Only a scope that reaches DONE-SUCCESS for the first time in the run counts as progress.
+- Candidates that hit stop-loss are dropped unless their acceptance item sets
+  "stop_loss_override" to a reason of at least 10 characters.
+- WIN, DONE-SUCCESS and "converged" are based on self-reported results. They are not audits,
+  and they never replace an independent review.
 """
 import concurrent.futures
 import hashlib
+import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -48,6 +59,15 @@ STOPWORDS = {
     "the", "a", "an", "of", "to", "in", "for", "and", "or", "with", "via", "by", "on", "is",
     "are", "that", "this", "from", "failed", "failure", "attempt", "route", "conjecture",
 }
+
+
+def _load_gate():
+    """Load the sibling gate by path: `python -I` keeps scripts/ off sys.path."""
+    path = Path(__file__).resolve().with_name("adjudicate_gate.py")
+    spec = importlib.util.spec_from_file_location("fms_adjudicate_gate", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def now() -> str:
@@ -97,10 +117,6 @@ def load_traces(path: Path) -> list:
         except json.JSONDecodeError:
             continue
     return recs
-
-
-def _map_outcome(outcome: str) -> str:
-    return {"success": "DONE-SUCCESS", "partial": "PARTIAL", "failure": "FAILED"}.get(outcome, "UNFINISHED")
 
 
 def scope_stats(task: str, recs: list) -> dict:
@@ -160,7 +176,7 @@ def scope_stats(task: str, recs: list) -> dict:
         elif ev == "trace_start":
             state = "UNFINISHED"
         elif ev == "trace_step":
-            state = _map_outcome(lo) if lo in ("success", "partial", "failure") else "UNFINISHED"
+            state = "UNFINISHED"  # a step after a close re-opens the scope
         elif lo == "success":
             state = "DONE-SUCCESS"
         elif lo == "partial":
@@ -209,29 +225,9 @@ def _text_similarity(a: str, b: str) -> float:
     return len(ta & tb) / len(ta | tb)
 
 
-def _novelty_reject(text: str, deadends_path: str, quarantine_dir: str, threshold: float = 0.60) -> tuple[bool, float, str]:
-    corpus: list[tuple[str, str]] = []
-    if deadends_path:
-        dp = Path(deadends_path)
-        if dp.is_file():
-            for idx, line in enumerate(dp.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                s = line.strip()
-                if len(s) >= 12 and not s.startswith("#"):
-                    corpus.append((f"{dp.name}:L{idx}", s))
-    if quarantine_dir:
-        qd = Path(quarantine_dir)
-        if qd.is_dir():
-            for fp in sorted(qd.rglob("*")):
-                if fp.is_file() and fp.suffix in (".md", ".txt", ".lean", ".py", ".json"):
-                    raw = fp.read_text(encoding="utf-8", errors="replace").strip()
-                    if raw:
-                        corpus.append((str(fp), raw[:2000]))
-    best_sim, best_src = 0.0, ""
-    for src, ref in corpus:
-        sim = _text_similarity(text, ref)
-        if sim > best_sim:
-            best_sim, best_src = sim, src
-    return best_sim >= threshold, round(best_sim, 3), best_src
+def _novelty_reject(text: str, corpus: list, gate, threshold: float = 0.60) -> tuple[bool, float, str]:
+    sim, src = gate.closest_entry(text, corpus)
+    return sim >= threshold, round(sim, 3), src
 
 
 def learned_adjustment(scope: str, st: dict) -> tuple[int, str, bool]:
@@ -311,7 +307,13 @@ def cmd_candidates(kv: dict) -> int:
     deadends_path = kv.get("deadends", "")
     quarantine_dir = kv.get("quarantine", "")
 
+    gate, corpus = None, []
+    if deadends_path or quarantine_dir:
+        gate = _load_gate()
+        corpus = gate.collect_corpus(deadends_path, quarantine_dir)
+
     cands = []
+    filtered = []
     acceptance_ids: set[str] = set()
     for it in items:
         iid = it.get("id", "?")
@@ -333,6 +335,10 @@ def cmd_candidates(kv: dict) -> int:
         rationale = it.get("tier", it.get("detail", "acceptance item"))
         if why and why != "no adjustment":
             rationale += f" [learned: {why}]"
+        override = str(it.get("stop_loss_override") or "").strip()
+        if stop_loss and len(override) >= 10:
+            stop_loss = False
+            rationale += f" [stop-loss override: {override}]"
         cand = {
             "id": iid, "kind": kind, "target": iid,
             "value": value, "cost": cost, "deps": deps,
@@ -345,13 +351,14 @@ def cmd_candidates(kv: dict) -> int:
 
     for s, st in stats.items():
         if st["state"] == "SKIPPED" and s not in acceptance_ids:
-            value, why, _ = apply_learned(SKIP_RETRY_VALUE, s, learned)
+            value, why, stop_loss = apply_learned(SKIP_RETRY_VALUE, s, learned)
             rationale = "previously skipped scope"
             if why and why != "no adjustment":
                 rationale += f" [learned: {why}]"
             cands.append({"id": f"retry-skipped:{s}", "kind": "attempt-skipped",
                           "target": s, "value": value, "cost": 1, "deps": [],
-                          "deps_met": True, "rationale": rationale})
+                          "deps_met": True, "stop_loss_switch": stop_loss,
+                          "rationale": rationale})
 
     if kv.get("probes"):
         probes = load_json(kv["probes"], "probes")
@@ -360,14 +367,17 @@ def cmd_candidates(kv: dict) -> int:
             bold = bool(p.get("bold"))
             pid = p.get("id", "?")
             probe_text = f"{p.get('target', pid)} {p.get('rationale', '')}"
-            if (deadends_path or quarantine_dir):
-                dup, sim, src = _novelty_reject(probe_text, deadends_path, quarantine_dir)
+            if gate is not None:
+                # Check the route on its own too, so a long rationale cannot hide a repeat.
+                checks = [_novelty_reject(t, corpus, gate) for t in (p.get("target", pid), probe_text)]
+                dup, sim, src = max(checks, key=lambda c: c[1])
                 if dup:
+                    filtered.append({"id": pid, "similarity": sim, "closest_source": src})
                     continue
             default_val = 2 if (precedent and bold) else (1 if bold else 2)
             if bold and plateau:
                 default_val = max(default_val, 4)
-            value, why, _ = apply_learned(p.get("value", default_val), pid, learned)
+            value, why, stop_loss = apply_learned(p.get("value", default_val), pid, learned)
             if bold and plateau:
                 value = max(value, 4)
             rationale = p.get("rationale", "agent-proposed probe")
@@ -380,10 +390,10 @@ def cmd_candidates(kv: dict) -> int:
                 "target": p.get("target", pid), "value": value,
                 "cost": p.get("cost", 1), "deps": p.get("deps", []),
                 "deps_met": all(d in ok for d in p.get("deps", [])),
-                "bold": bold, "rationale": rationale,
+                "bold": bold, "stop_loss_switch": stop_loss, "rationale": rationale,
             })
 
-    payload = {"task": task, "plateau_detected": plateau, "candidates": cands}
+    payload = {"task": task, "plateau_detected": plateau, "candidates": cands, "filtered": filtered}
     if kv.get("out"):
         save_json(kv["out"], payload)
     if kv.get("format") == "json":
@@ -395,6 +405,9 @@ def cmd_candidates(kv: dict) -> int:
             sl = " [STOP-LOSS-SWITCH]" if c.get("stop_loss_switch") else ""
             print(f"  value={c['value']} cost={c['cost']} {c['kind']:16} "
                   f"{c['id']}{flag}{sl} — {c['rationale']}")
+        for x in filtered:
+            print(f"  filtered as a near-duplicate: {x['id']} "
+                  f"(similarity={x['similarity']}, closest={x['closest_source']})")
     return 0
 
 
@@ -415,6 +428,8 @@ def cmd_decide(kv: dict) -> int:
     for c in cands:
         if not c.get("deps_met", True):
             eliminated.append({"id": c["id"], "reason": "unmet dependencies"})
+        elif c.get("stop_loss_switch"):
+            eliminated.append({"id": c["id"], "reason": "stop-loss: switch route, or record stop_loss_override"})
         elif max_cost is not None and c.get("cost", 1) > max_cost:
             eliminated.append({"id": c["id"],
                                "reason": f"cost {c['cost']} over max-cost {kv['max-cost']}"})
@@ -544,16 +559,16 @@ def cmd_adjudicate(kv: dict) -> int:
 
 
 def progress_hash(task: str, trace_path: Path) -> str:
-    recs = [r for r in load_traces(trace_path)
-            if r.get("task") == task and r.get("event") in ("trace_done", "trace_invalidate", "trace_skip")]
-    key = "|".join(f"{r.get('scope')}:{r.get('event')}:{r.get('outcome', r.get('reason', ''))}" for r in recs)
-    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    """Hash of the scopes that are DONE-SUCCESS; failures, skips and retries do not change it."""
+    ok, _ = scope_success(task, load_traces(trace_path))
+    return hashlib.sha256("|".join(sorted(ok)).encode("utf-8")).hexdigest()[:16]
 
 
 def windowed_recs(recs: list, task: str, window: int) -> list:
     """Only events from the last `window` distinct rounds."""
-    rounds = sorted({r.get("round", "-") for r in recs
-                     if r.get("task") == task and r.get("event") == "trace_done"})
+    # Order rounds by first appearance: as strings, "10" would sort before "2".
+    rounds = list(dict.fromkeys(r.get("round", "-") for r in recs
+                                if r.get("task") == task and r.get("event") == "trace_done"))
     if not rounds or window <= 0:
         return [r for r in recs if r.get("task") == task]
     keep = set(rounds[-window:])
@@ -637,7 +652,25 @@ def _split_cmd(cmd: str) -> list[str]:
     return parts
 
 
+def _usage(value) -> float:
+    """Usage from a hook; anything that is not finite and non-negative counts as 0."""
+    try:
+        x = float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return x if math.isfinite(x) and x >= 0 else 0.0
+
+
 def _parse_hook_output(stdout_text: str, stderr_text: str, rc: int, res_file: Path) -> dict:
+    """Parse a hook result. A nonzero exit code always overrides the reported status."""
+    res = _reported_result(stdout_text, stderr_text, rc, res_file)
+    if rc != 0 and res.get("status") != "failure":
+        res = {**res, "reported_status": res.get("status"), "status": "failure",
+               "lesson": f"execute hook exited with code {rc} but reported '{res.get('status')}'"}
+    return res
+
+
+def _reported_result(stdout_text: str, stderr_text: str, rc: int, res_file: Path) -> dict:
     if res_file.is_file():
         try:
             obj = json.loads(res_file.read_text(encoding="utf-8"))
@@ -678,6 +711,9 @@ def run_execute_hook(execute_cmd: str, plan: dict, tmp_dir: Path) -> dict:
     except subprocess.TimeoutExpired:
         return {"status": "failure", "evidence": "timeout after 3600s",
                 "lesson": "execute hook timed out after 3600s", "exit_code": 124}
+    except (OSError, ValueError) as exc:
+        return {"status": "failure", "evidence": f"hook did not start: {exc}",
+                "lesson": f"execute hook could not be started: {exc}", "exit_code": 127}
     finally:
         for p in (Path(plan_path), res_file):
             try:
@@ -776,7 +812,7 @@ def cmd_run(kv: dict) -> int:
 
     tmp = Path(tempfile.mkdtemp(prefix="auto-run-"))
     no_prog_streak = 0
-    prev_hash = progress_hash(task, trace_path)
+    ever_done, _ = scope_success(task, load_traces(trace_path))
     last_rnd = 0
 
     for rnd in range(1, rounds + 1):
@@ -889,8 +925,8 @@ def cmd_run(kv: dict) -> int:
                 "evidence": res.get("evidence", ""),
                 "lesson": res.get("lesson", ""),
             })
-            tok_sum += float(res.get("tokens", 0) or 0)
-            cost_sum += float(res.get("cost", 0) or 0)
+            tok_sum += _usage(res.get("tokens"))
+            cost_sum += _usage(res.get("cost"))
 
         save_json(str(tmp / f"r{rnd}.json"), {"results": outs})
         with redirect_stdout(io.StringIO()):
@@ -910,11 +946,9 @@ def cmd_run(kv: dict) -> int:
             _record_escalation(escalate_path, "T6", f"round {rnd} abandon-all-with-lessons",
                                "; ".join(x.get("lesson", "") for x in outs if x.get("lesson")) or "all lanes failed")
 
-        if cur_hash == prev_hash:
-            no_prog_streak += 1
-        else:
-            no_prog_streak = 0
-        prev_hash = cur_hash
+        done_now, _ = scope_success(task, load_traces(trace_path))
+        no_prog_streak = 0 if done_now - ever_done else no_prog_streak + 1
+        ever_done |= done_now
 
         if budget_file:
             bstate, bkeys = update_budget_ledger(budget_file, 1, tok_sum, elapsed, cost_sum)
@@ -934,16 +968,16 @@ def cmd_run(kv: dict) -> int:
             append_jsonl(round_log, {"ts": now(), "type": "no_progress_breaker", "round": rnd,
                                      "task": task, "streak": no_prog_streak, "progress_hash": cur_hash})
             write_handoff(handoff_path, task, rnd,
-                          f"no-progress breaker ({no_prog_streak} unchanged round(s), hash={cur_hash})",
+                          f"no-progress breaker ({no_prog_streak} round(s) without a new success, hash={cur_hash})",
                           trace_path, conv_after)
             _record_escalation(escalate_path, "T6", f"no-progress breaker at round {rnd}",
-                               f"hash={cur_hash} unchanged for {no_prog_streak} round(s)")
+                               f"hash={cur_hash}; {no_prog_streak} round(s) without a new success")
             if fmt == "json":
                 print(json.dumps({"status": "no_progress_breaker", "round": rnd,
                                   "streak": no_prog_streak, **conv_after}, ensure_ascii=False, indent=2))
             else:
                 print(f"[auto-research] run: no-progress breaker triggered at round {rnd} "
-                      f"(hash={cur_hash} unchanged {no_prog_streak}x).")
+                      f"({no_prog_streak} round(s) without a new success, hash={cur_hash}).")
             return 4
 
         if fmt != "json":

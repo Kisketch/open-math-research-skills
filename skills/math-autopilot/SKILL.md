@@ -5,7 +5,7 @@ description: >-
   research directions, reasons automatically, and writes back through adjudication.
   Use when running unattended duty, batch verification queues, or blocker expansion rounds.
   Do NOT use for task creation, acceptance self-labeling, external transmission, or charter edits.
-version: "3.3.0"
+version: "3.3.1"
 ---
 
 # math-autopilot — Autopilot (unattended duty engine, adjudicate-don't-wait)

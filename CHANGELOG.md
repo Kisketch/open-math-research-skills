@@ -1,5 +1,39 @@
 # CHANGELOG — Frontier Math Suite
 
+## v3.3.1 (2026-11-30) — Gate fixes (fail closed)
+
+**Behavior changes** (update any callers):
+- `subagent_dispatch.py merge-check --write-trace` now requires `--worktree` and `--base`. It compares all
+  committed, staged, unstaged and untracked changes with the allowed scope and declared artifacts, and
+  refuses `..`, absolute paths and symlinks that leave the scope. Git-ignored files are not checked.
+- Prover, explorer and writer results no longer count as verified until a verifier or auditor from another
+  session passes that exact submission (`audit_verdicts`). A failed audit re-opens the scope. If a dependency
+  changes, results that used it, including its audits, become stale. Traces written before this version have
+  no session or version data, so that work must be redone and audited.
+- `ready-batch --board` respects the scopes of active claims; a claim with an unknown scope blocks the batch.
+- `label_gate.py` previously accepted "10 matches" as zero. It now needs one exact count and a separate
+  exemption for each hit, and refuses empty scans, unrecognized lines and unknown labels.
+- `auto_research.py`: a nonzero hook exit code is always a failure, and a hook that cannot start is recorded
+  as one. Failures and retries no longer reset the no-progress breaker, and stop-loss candidates are dropped
+  unless a `stop_loss_override` reason is recorded. Invalid usage values from hooks count as 0, and rounds
+  are no longer sorted as text.
+- `adjudicate_gate.py dual-verdict` without `--producer-session` falls back to CONSERVATIVE_DEFAULT.
+  `novelty-check` compares route columns, splits Chinese text into bigrams and refuses missing paths;
+  `auto_research.py` uses the same comparison. It can still miss reworded routes.
+- `claim_gate.py` holds a cross-process file lock from read to write. Previously, two processes could both
+  claim the same entry, or overwrite each other's claims.
+- `budget_enforcer.py` refuses unknown actions and options, negative, NaN or infinite amounts, and `init` on
+  an existing ledger.
+- `pattern_triage.py check-scaffold` requires a `no_counterexample_in_range` outcome; with `--require-audit`,
+  every answer must also have `"consistent": true`.
+- `proof_trace.py` and `auto_research.py`: a step added after a scope is closed re-opens it.
+
+Other changes:
+- NEW `tests/test_gate_regressions.py`. The reported failures were reproduced on v3.3.0 before the fixes.
+  Two tests in `tests/test_suite.py` relied on the old unsafe behavior and were updated.
+- The READMEs now say which external guards are not included and what the scripts cannot check.
+- All 9 `SKILL.md` versions: `3.3.0` → `3.3.1`.
+
 ## v3.3.0 (2026-11-30) — Hardened autonomy, deep-thinking gates & invariant fixes
 
 - NEW `scripts/pattern_triage.py`: parses `notes/breakthrough-patterns.md` (Patterns 1–12), ranks patterns by obstruction signals (with Pattern 10 cheap-clever priority and `--failed` exclusion), builds Explore+Falsification+CoVe scaffolds, and rejects shallow/paraphrased routes (`check-scaffold`).

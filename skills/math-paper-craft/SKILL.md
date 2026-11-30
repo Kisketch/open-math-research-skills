@@ -4,7 +4,7 @@ description: >-
   Evidence-bound mathematical writing workshop, from evidence ledger to submission-ready LaTeX.
   Use when verified results must become papers, or when polishing prose and managing BibTeX.
   Do NOT use for adversarial review, filling proof gaps, or retrieval and novelty audits.
-version: "3.3.0"
+version: "3.3.1"
 ---
 
 # math-paper-craft — Evidence-Bound Writing Workshop

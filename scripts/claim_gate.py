@@ -6,16 +6,29 @@ Usage (run with -I, from the suite root):
   python -I scripts/claim_gate.py <task-board.json> release <entry-id> <claimer>
 
 Board format: JSON object {"entries": [{id, status, claimed_by, ...}, ...]}.
-claim: asserts claimed_by is empty, then atomically sets claimed_by + status=claimed
-  via tmp-file + os.replace (single read-modify-write, no race window).
-  On conflict: refuse with non-zero exit, board untouched.
+An OS file lock on <board>.lock is held from read to write, so concurrent claims
+cannot both succeed or overwrite each other. The OS releases it if the process dies;
+the lock file itself is kept. Writers that bypass this script are not covered, and
+some network file systems do not support these locks.
+claim: asserts claimed_by is empty, then sets claimed_by + status=claimed
+  via tmp-file + os.replace. On conflict, or if the lock stays busy for
+  LOCK_TIMEOUT seconds: refuse with non-zero exit, board untouched.
 release: clears the claim only if the caller is the current claimer.
 """
 import json
 import os
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+LOCK_TIMEOUT = 30.0
 
 
 def load_board(path: Path) -> dict:
@@ -44,11 +57,56 @@ def atomic_write(path: Path, board: dict) -> None:
         raise
 
 
+def _try_lock(fh) -> bool:
+    try:
+        if os.name == "nt":
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except (BlockingIOError, PermissionError):
+        return False
+
+
+@contextmanager
+def board_lock(board: Path):
+    """Yield True while holding the cross-process lock, or False on timeout."""
+    with open(board.with_name(board.name + ".lock"), "a+b") as fh:
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        held = _try_lock(fh)
+        while not held and time.monotonic() < deadline:
+            time.sleep(0.02)
+            held = _try_lock(fh)
+        try:
+            yield held
+        finally:
+            if held and os.name == "nt":
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            # On POSIX, closing the file releases the lock.
+
+
 def main() -> int:
     if len(sys.argv) != 5 or sys.argv[2] not in ("claim", "release"):
         print(__doc__)
         return 2
-    board_path, action, entry_id, claimer = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+    board_path, action, entry_id, claimer = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3], sys.argv[4]
+    if not claimer.strip():
+        print("[claim-gate] claimer must not be empty.")
+        return 2
+    if not board_path.is_file():
+        print(f"[claim-gate] board not found: {board_path}")
+        return 2
+    with board_lock(board_path) as held:
+        if not held:
+            print(f"[claim-gate] REFUSED: the board lock stayed busy for {LOCK_TIMEOUT:.0f}s.")
+            return 1
+        return update_board(board_path, action, entry_id, claimer)
+
+
+def update_board(board_path: Path, action: str, entry_id: str, claimer: str) -> int:
+    """Read, check and write the board. The caller must hold the lock."""
     board = load_board(board_path)
     entries = board.get("entries", [])
     entry = next((e for e in entries if e.get("id") == entry_id), None)

@@ -51,9 +51,11 @@ the loop driver (`run`) repeats the cycle until converge/park/budget/breaker fir
    retries of failed scopes (learned-adjusted), attempts of skipped scopes, next
    acceptance items, plus agent-proposed probes (`bold-probe` gets boosted during plateaus).
    Run `adjudicate_gate.py novelty-check` (or pass `--deadends`/`--quarantine`) to filter
-   near-duplicate probes before spending attempt budget.
+   near-duplicate probes before spending attempt budget. This only compares text, so also
+   review dead ends by hand. Filtered probes are listed under `filtered`.
 3. **DECIDE.** The script disposes (`auto_research.py decide --fanout K`): it drops unmet
-   dependencies and over-budget items, ranks by learned-value-then-cost, breaks ties by
+   dependencies, over-budget items and stop-loss candidates (unless the item records a
+   `stop_loss_override` reason of at least 10 characters), ranks by learned-value-then-cost, breaks ties by
    id, and writes the decision record with every elimination reason. The ranking is
    binding unless a dual-verdict adjudication overrides it (`adjudicate_gate.py dual-verdict`).
    No viable candidate is a park-with-event signal (exit 3), never a question.
@@ -74,8 +76,10 @@ the loop driver (`run`) repeats the cycle until converge/park/budget/breaker fir
    to `--round-log`.
 8. **CONVERGE.** Ask the referee (`auto_research.py converge --task T --acceptance A.json --window K`):
    requires all acceptance items `DONE-SUCCESS` (zero `never_started`, zero `open_gaps`,
-   positive `successes`); empty traces never falsely converge. Also tracks `progress_hash`
-   across executed rounds (`--no-progress-limit N`, `--budget LEDGER.json` 90% switch / cap breach -> exit 4 + handoff).
+   positive `successes`); empty traces never falsely converge. This is based on self-reported
+   results, so it is **not an audit**. A round counts as progress only if a scope reaches
+   DONE-SUCCESS for the first time in the run; failures, partial results and retries do not
+   reset the breaker. A nonzero hook exit code is always a failure (`--no-progress-limit N`, `--budget LEDGER.json` 90% switch / cap breach -> exit 4 + handoff).
 
 Deterministic tiebreak order (no stalls, ever): higher learned value → lower cost →
 lexicographically smaller id. A tie is not a reason to ask; it is a reason to take

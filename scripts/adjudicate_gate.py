@@ -3,13 +3,16 @@
 
 Enforces full-auto-spec.md §4.1(a), §4.4, §4.5(6), and §5:
 - dual-verdict: isolated AD-1 (advocate) vs AD-2 (adversary); fail-closed to CONSERVATIVE_DEFAULT
-  on missing AD-2, session/family contamination, missing locators, or any DISAGREE.
+  on missing AD-2 or --producer-session, session/family contamination, missing locators,
+  or any DISAGREE. Session IDs are self-reported; the gate only checks that they differ.
 - queue-add / queue-list / queue-resolve: append-only autopilot/escalation-queue.jsonl writer.
-- novelty-check: ShinkaEvolve-style rejection sampling against deadends.md & conjectures/bold/.
+- novelty-check: text-similarity screen against deadends.md & conjectures/bold/. In Markdown
+  tables it compares the route column (or each cell if there is none); Chinese uses character
+  bigrams. It can miss reworded routes, so "novel" never replaces a manual dead-end review.
 
 Subcommands (run with python -I from suite root):
   dual-verdict  --subject S --trigger T1|...|T7|domain1..5 --ad1 A1.json [--ad2 A2.json]
-                [--producer-session SID] [--require-cross-family]
+                --producer-session SID [--require-cross-family]
                 [--queue autopilot/escalation-queue.jsonl] [--round-log R.jsonl] [--out V.json]
   queue-add     --queue Q.jsonl --tier normal|highest --source T1..T9|INV-n --mechanism M
                 --outcome O --action none|review|release|approve-guard-change [--dissent D]
@@ -157,7 +160,9 @@ def cmd_dual_verdict(kv: dict) -> int:
         s1, s2 = str(ad1["session_id"]).strip(), str(ad2["session_id"]).strip()
         if s1 == s2:
             reasons.append(f"isolation breach: AD-1 and AD-2 share session_id '{s1}'")
-        if producer_sid and producer_sid in (s1, s2):
+        if not producer_sid:
+            reasons.append("isolation unverified: --producer-session is missing")
+        elif producer_sid in (s1, s2):
             reasons.append(f"isolation breach: adjudicator shares producer session_id '{producer_sid}'")
         if require_cross:
             f1 = str(ad1.get("model_family", "")).strip().lower()
@@ -301,22 +306,67 @@ def cmd_queue_resolve(kv: dict) -> int:
     return 0
 
 
+MIN_CONTAINMENT_TOKENS = 6
+ROUTE_HEADERS = {"route", "routes", "approach", "路线", "失败路线"}
+
+
 def tokenize(text: str) -> list[str]:
-    return [t for t in re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]{2,}", text.lower())
-            if t not in STOPWORDS and len(t) > 1]
-
-
-def ngrams(tokens: list[str]) -> set[str]:
-    uni = set(tokens)
-    bi = {f"{tokens[i]}_{tokens[i+1]}" for i in range(len(tokens) - 1)}
-    return uni | bi
+    """Latin words plus Chinese character bigrams (Chinese text has no spaces)."""
+    out: list[str] = []
+    for tok in re.findall(r"[a-z0-9_]+|[\u3400-\u9fff]+", text.lower()):
+        if tok[0] >= "\u3400":
+            out.extend(tok[i:i + 2] for i in range(len(tok) - 1))
+        elif tok not in STOPWORDS and len(tok) > 1:
+            out.append(tok)
+    return out
 
 
 def similarity(a: str, b: str) -> float:
-    sa, sb = ngrams(tokenize(a)), ngrams(tokenize(b))
+    """Max of Jaccard and containment; containment needs enough tokens to be meaningful."""
+    sa, sb = set(tokenize(a)), set(tokenize(b))
     if not sa or not sb:
         return 0.0
-    return len(sa & sb) / len(sa | sb)
+    common = len(sa & sb)
+    score = common / len(sa | sb)
+    smaller = min(len(sa), len(sb))
+    if smaller >= MIN_CONTAINMENT_TOKENS:
+        score = max(score, common / smaller)
+    return score
+
+
+def _cells(line: str) -> list[str]:
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+
+
+def deadend_entries(text: str, name: str) -> list[tuple[str, str]]:
+    """One entry per prose line; for tables, the route column or each cell if there is none."""
+    lines = text.splitlines()
+    out: list[tuple[str, str]] = []
+    route_col: int | None = None
+    in_table = False
+    for idx, raw in enumerate(lines, 1):
+        s = raw.strip()
+        if not (s.startswith("|") and s.endswith("|") and len(s) > 1):
+            in_table, route_col = False, None
+            if len(s) >= 12 and not s.startswith("#"):
+                out.append((f"{name}:L{idx}", s))
+            continue
+        cells = _cells(s)
+        if cells and all(re.fullmatch(r":?-+:?", c) for c in cells):
+            continue
+        following = lines[idx].strip() if idx < len(lines) else ""
+        if not in_table:
+            in_table = True
+            heads = _cells(following) if following.startswith("|") else []
+            if heads and all(re.fullmatch(r":?-+:?", c) for c in heads):
+                route_col = next((i for i, c in enumerate(cells) if c.lower() in ROUTE_HEADERS), None)
+                continue
+        if route_col is not None and route_col < len(cells):
+            chosen = [cells[route_col]]
+        else:
+            chosen = [c for c in cells if len(c) >= 12]
+        out.extend((f"{name}:L{idx}", c) for c in chosen if c)
+    return out
 
 
 def collect_corpus(deadends_path: str, quarantine_dir: str) -> list[tuple[str, str]]:
@@ -324,10 +374,7 @@ def collect_corpus(deadends_path: str, quarantine_dir: str) -> list[tuple[str, s
     if deadends_path:
         dp = Path(deadends_path)
         if dp.is_file():
-            for idx, line in enumerate(dp.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                s = line.strip()
-                if len(s) >= 12 and not s.startswith("#"):
-                    corpus.append((f"{dp.name}:L{idx}", s))
+            corpus.extend(deadend_entries(dp.read_text(encoding="utf-8", errors="replace"), dp.name))
     if quarantine_dir:
         qd = Path(quarantine_dir)
         if qd.is_dir():
@@ -337,6 +384,15 @@ def collect_corpus(deadends_path: str, quarantine_dir: str) -> list[tuple[str, s
                     if txt:
                         corpus.append((str(fp), txt[:2000]))
     return corpus
+
+
+def closest_entry(text: str, corpus: list[tuple[str, str]]) -> tuple[float, str]:
+    best_sim, best_src = 0.0, ""
+    for src, ref in corpus:
+        sim = similarity(text, ref)
+        if sim > best_sim:
+            best_sim, best_src = sim, src
+    return best_sim, best_src
 
 
 def cmd_novelty_check(kv: dict) -> int:
@@ -351,19 +407,20 @@ def cmd_novelty_check(kv: dict) -> int:
         print("[adjudicate-gate] novelty-check requires --candidate TEXT or --candidate-file PATH.")
         return 2
     threshold = float(kv.get("threshold", "0.60"))
+    for key in ("deadends", "quarantine"):
+        if kv.get(key) and not Path(kv[key]).exists():
+            print(f"[adjudicate-gate] --{key} path not found: {kv[key]}")
+            return 2
     corpus = collect_corpus(kv.get("deadends", ""), kv.get("quarantine", ""))
-    best_sim, best_src = 0.0, ""
-    for src, txt in corpus:
-        sim = similarity(cand, txt)
-        if sim > best_sim:
-            best_sim, best_src = sim, src
+    best_sim, best_src = closest_entry(cand, corpus)
     novel = best_sim < threshold
     payload = {"novel": novel, "max_similarity": round(best_sim, 3),
                "threshold": threshold, "closest_source": best_src}
     if kv.get("format") == "json":
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        tag = "NOVEL" if novel else "REJECTED (near-duplicate)"
+        tag = ("NO NEAR-DUPLICATE FOUND (text check only; still review dead ends by hand)"
+               if novel else "REJECTED (near-duplicate)")
         print(f"[adjudicate-gate] {tag}: max_similarity={best_sim:.3f} (threshold={threshold})"
               + (f" closest={best_src}" if best_src else ""))
     return 0 if novel else 1

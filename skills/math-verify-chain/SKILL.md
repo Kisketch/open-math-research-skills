@@ -4,7 +4,7 @@ description: >-
   Four-tier Lean verification chain from compilation to independent replay.
   Use when grading proof drafts, auditing AI-generated Lean proofs, or checking vacuous truth.
   Do NOT use for generating conjectures, choosing proof routes, or publishing unexplained proofs.
-version: "3.3.0"
+version: "3.3.1"
 ---
 
 # math-verify-chain — Verification Chain

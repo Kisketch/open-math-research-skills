@@ -277,8 +277,9 @@ def validate_scaffold(data: dict, require_audit: bool, max_overlap: float) -> li
         errors.append("step_back_obstacle is missing or too vague (<15 chars)")
 
     ff = data.get("falsification_first") or {}
-    if not isinstance(ff, dict) or ff.get("outcome", "pending") == "pending":
-        errors.append("falsification_first was not executed (outcome is pending)")
+    if not isinstance(ff, dict) or ff.get("outcome") != "no_counterexample_in_range":
+        errors.append("falsification_first outcome must be 'no_counterexample_in_range' "
+                      "(pending, unknown and counterexample results are refused)")
     elif not str(ff.get("tested_range", "")).strip():
         errors.append("falsification_first missing tested_range (D9 requires explicit scope)")
 
@@ -330,6 +331,8 @@ def validate_scaffold(data: dict, require_audit: bool, max_overlap: float) -> li
                 errors.append(f"CoVe Q{k}: missing independent_check / command")
             if not str(q.get("blind_answer", "")).strip():
                 errors.append(f"CoVe Q{k}: missing blind_answer")
+            if q.get("consistent") is not True:
+                errors.append(f"CoVe Q{k}: consistent must be true (false or unanswered is refused)")
     return errors
 
 

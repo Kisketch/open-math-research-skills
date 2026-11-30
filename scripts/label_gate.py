@@ -7,13 +7,18 @@ Usage (run with -I, from the suite root):
 Labels machine_checked / externally_verified / verified_by_computation are granted
 only when the evidence directory proves the ladder was actually run:
   machine_checked:      L1 build log + L2 axiom-audit log + L3 --fresh replay log
-                        + rg bypass scan showing zero hits (or documented exemptions).
+                        + rg bypass scan with an explicit count of zero, or one
+                        EXEMPT line with a distinct locator for every hit.
   externally_verified:  everything above + L4 independent-checker log.
   verified_by_computation: exact-checker certificate + one-line rerun command record.
 Anything else (or missing evidence) fails closed to conjectural/unverified.
 
 Evidence convention (files inside --evidence):
   L1.log, L2_axioms.log, L3_fresh.log, rg_scan.log, L4.log, CERTIFICATE + RERUN.txt
+rg_scan.log format (any other non-blank line is refused, and so is an empty file):
+  exactly one count line:  "0 matches" | "N hits" | "total: N matches"
+  if N > 0, N lines:       "EXEMPT: <file>:<line> <reason, at least 10 characters>"
+The gate checks these records; it does not run the scan itself.
 Exit codes: 0 = label granted; 1 = downgraded (prints the fallback label); 2 = usage error.
 """
 import re
@@ -21,6 +26,9 @@ import sys
 from pathlib import Path
 
 TIER_A = {"machine_checked", "externally_verified", "verified_by_computation"}
+LOWER_LABELS = {"conjectural", "unverified", "accepted_by_review"}
+SCAN_COUNT_PAT = re.compile(r"(?:total:\s*)?(\d+)\s+(?:matches|hits)", re.I)
+SCAN_EXEMPT_PAT = re.compile(r"EXEMPT:\s+(\S+:\d+)\s+(\S.{9,})")
 
 AXIOM_ALLOW = {"propext", "Classical.choice", "Quot.sound"}
 CHEAT_PAT = re.compile(r"sorryAx|native_decide|skipKernelTC|implemented_by|unsafeBuiltin|\baxiom\s+\w+")
@@ -61,6 +69,28 @@ def check_l2_axioms(l2_text: str) -> list[str]:
     return problems
 
 
+def check_rg_scan(text: str) -> list[str]:
+    """Fail closed: one explicit count, and a distinct exemption for every hit."""
+    counts: list[int] = []
+    exempt: list[str] = []
+    for line in (raw.strip() for raw in text.splitlines()):
+        if not line:
+            continue
+        count = SCAN_COUNT_PAT.fullmatch(line)
+        exemption = SCAN_EXEMPT_PAT.fullmatch(line)
+        if count:
+            counts.append(int(count.group(1)))
+        elif exemption:
+            exempt.append(exemption.group(1))
+        else:
+            return [f"rg_scan.log has an unrecognized line: {line[:80]!r}"]
+    if len(counts) != 1:
+        return [f"rg_scan.log needs exactly one explicit count line, found {len(counts)}"]
+    if len(set(exempt)) != len(exempt) or len(exempt) != counts[0]:
+        return [f"rg bypass scan has {counts[0]} hit(s) but {len(set(exempt))} distinct valid exemption(s)"]
+    return []
+
+
 def check_machine(ev: Path) -> list:
     problems = []
     l1, l2, l3, rg = ev / "L1.log", ev / "L2_axioms.log", ev / "L3_fresh.log", ev / "rg_scan.log"
@@ -89,10 +119,7 @@ def check_machine(ev: Path) -> list:
         elif not re.search(r"--fresh\b|\bfresh\b", l3_text, re.I):
             problems.append("L3 log shows no --fresh replay (acceptance requires --fresh)")
 
-    rg_text = read(rg).strip()
-    if rg_text and not re.search(r"0\s+(matches|hits)|no matches|exit 1|\bclean\b", rg_text, re.I):
-        if "exemption" not in rg_text.lower():
-            problems.append("rg bypass scan not zero and no documented exemption")
+    problems.extend(check_rg_scan(read(rg)))
     return problems
 
 
@@ -104,11 +131,18 @@ def main() -> int:
     ev = Path(".")
     want_l4 = False
     if "--evidence" in sys.argv:
-        ev = Path(sys.argv[sys.argv.index("--evidence") + 1])
+        i = sys.argv.index("--evidence") + 1
+        if i >= len(sys.argv):
+            print("[label-gate] --evidence needs a directory.")
+            return 2
+        ev = Path(sys.argv[i])
     if "--l4" in sys.argv:
         want_l4 = True
 
-    if label not in TIER_A:
+    if label not in TIER_A | LOWER_LABELS:
+        print(f"[label-gate] unknown label '{label}'. Legal: {sorted(TIER_A | LOWER_LABELS)}")
+        return 2
+    if label in LOWER_LABELS:
         print(f"[label-gate] '{label}' is not Tier-A; no ladder evidence required.")
         return 0
 

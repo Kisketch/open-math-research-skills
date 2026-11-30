@@ -5,7 +5,7 @@ description: >-
   DAG wave splitting, claim-locked disjoint scopes, context-stripped worker briefs, shadow verification/writing,
   and gated merges. Use when dispatching subagents jointly to accelerate lemma proving, falsification,
   literature checks, or paper drafting. Do NOT use for inventing unverified theorems or skipping L1-L4 gates.
-version: "3.3.0"
+version: "3.3.1"
 ---
 
 # math-subagent-relay — Multi-Subagent Paper Relay & Parallel Orchestration
@@ -31,7 +31,7 @@ Load when: running Explore → Select → Execute → Audit rounds → `../../no
 
 ## Workflow
 
-1. **DAG decomposition & conflict-free wave check.** Break the paper target into atomic nodes `{id, role, deps, mutable_scope, statement, checker_cmd}` (five-line lemma granularity per Pattern 11 for Lean proofs). Assign each worker a strictly disjoint `mutable_scope` (e.g., `proofs/Generated/L3.lean`, `workstreams/L4_bound/`, `writing/fragments/sec3.tex`). Run `scripts/subagent_dispatch.py ready-batch --dag DAG.json` to select the maximum conflict-free parallel batch (zero overlapping `mutable_scope`, claimed exclusively via `scripts/claim_gate.py`).
+1. **DAG decomposition & conflict-free wave check.** Break the paper target into atomic nodes `{id, role, deps, mutable_scope, statement, checker_cmd}` (five-line lemma granularity per Pattern 11 for Lean proofs). Assign each worker a strictly disjoint `mutable_scope` (e.g., `proofs/Generated/L3.lean`, `workstreams/L4_bound/`, `writing/fragments/sec3.tex`). Run `scripts/subagent_dispatch.py ready-batch --dag DAG.json --board task-board.json` to select the maximum conflict-free parallel batch (zero overlapping `mutable_scope`, claimed exclusively via `scripts/claim_gate.py`).
    Load when: choosing a parallel topology (Explore Relay / Lemma DAG / Shadow Pipeline / Dual-Blind Audit) → references/relay-topologies.md
 2. **Pre-flight falsification & pattern routing.** Before spawning heavy `prover` workers on an unproved claim, always dispatch a lightweight `falsifier` worker (`n=0,1,2`, boundary/degenerate checks, `mpmath` counterexample probe) in parallel with or ahead of proving. When stuck, run `scripts/pattern_triage.py match` and launch 3 orthogonal `explorer` workers on distinct Breakthrough Patterns (including Pattern 10 cheap-clever and 1 Bold Lane worker checked against `scripts/adjudicate_gate.py novelty-check`).
    Load when: designing Explore/Falsify waves → references/relay-topologies.md
@@ -42,7 +42,7 @@ Load when: running Explore → Select → Execute → Audit rounds → `../../no
    - `literature` worker verifies citations/DOIs/arXiv IDs via `math-seminar`.
    - `writer` worker updates isolated `writing/fragments/` and `evidence_ledger` candidates strictly for already-verified items (never ahead of verification).
 5. **Preempt stalls & enforce fast fail-over.** Never block the entire paper waiting indefinitely on one slow subagent: if a worker hits its `budget_slice`, times out, or repeats the same error twice (`D10`), record `failure` + one-line lesson, reclaim its `claim_gate`, and immediately re-dispatch either an alternative Pattern worker or split the blocking lemma further (`Pattern 11`).
-6. **Gated merge into shared truth (Coordinator-Only Write).** Workers NEVER touch `paper.tex`, `events.jsonl`, `verification/proof_traces.jsonl`, or `task-board.json`. As each worker finishes, the coordinator runs `scripts/subagent_dispatch.py merge-check --packet P.json --result R.json --write-trace` (rejecting out-of-scope edits, missing locators, or self-assigned Tier-A labels). If a `falsifier` or `auditor` breaks an earlier assumption or proof, immediately run `scripts/proof_trace.py invalidate` to reopen dependent nodes.
+6. **Gated merge into shared truth (Coordinator-Only Write).** Workers NEVER touch `paper.tex`, `events.jsonl`, `verification/proof_traces.jsonl`, or `task-board.json`. As each worker finishes, the coordinator runs `scripts/subagent_dispatch.py merge-check --packet P.json --result R.json --worktree DIR --base COMMIT --write-trace`. It rejects out-of-scope or undeclared git changes, missing locators, self-assigned Tier-A labels and stale dependencies. Dependent proofs stay blocked until a verifier or auditor from another session passes the exact submission. If a `falsifier` or `auditor` breaks an earlier assumption or proof, immediately run `scripts/proof_trace.py invalidate` to reopen dependent nodes.
 7. **Dual-blind gate, paper assembly & next wave.** Consequential theorem claims and `paper.tex` section merges pass `scripts/adjudicate_gate.py dual-verdict` (stripped AD-1 vs AD-2, distinct `session_id`s). On pass, coordinator integrates verified fragments into `paper.tex` + `writing/evidence_ledger.json`, updates `scripts/frontier.py`, logs via `scripts/event_append.py`, and calls `ready-batch` again until the DAG converges or hits a machine stop (`budget_enforcer.py` 90% switch / no-progress breaker).
 
 ## Checkpoints
